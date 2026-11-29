@@ -463,14 +463,19 @@ def _pull_from_rclone_drive_if_exists(
         log(f"⚡ 检测到本地高速盘 ({local_dir}) 已完整校验 {len(remote_weights)} 个核心权重及配套文件，0 秒直接复用！")
         return True
 
-    log(f"☁️ 正在从您的 Google Drive ({remote_src}) 16 路并发高速拉取 {len(remote_weights)} 个权重文件 (共 {len(remote_entries)} 个文件) 至本地 ({local_dir})...")
+    # 自适应 32 路甜点并发：多分片大模型 (8×4) 避免 16×16=256 路随机写触发 Colab 脏页刷盘卡顿与 Drive 软限流；单/少大文件模型 (4×8) 拉满单文件吞吐
+    if len(remote_weights) >= 6:
+        rc_transfers, rc_streams, rc_cutoff = "8", "4", "128M"
+    else:
+        rc_transfers, rc_streams, rc_cutoff = "4", "8", "64M"
+    log(f"☁️ 正在从您的 Google Drive ({remote_src}) {rc_transfers}×{rc_streams} 并发高速拉取 {len(remote_weights)} 个权重文件 (共 {len(remote_entries)} 个文件) 至本地 ({local_dir})...")
     cmd_fg = [
         "rclone", "copy", remote_src, local_dir,
         "--config", rc_conf,
-        "--transfers", "16",
-        "--multi-thread-streams", "16",
-        "--multi-thread-cutoff", "64M",
-        "--buffer-size", "64M",
+        "--transfers", rc_transfers,
+        "--multi-thread-streams", rc_streams,
+        "--multi-thread-cutoff", rc_cutoff,
+        "--buffer-size", "32M",
         "--drive-chunk-size", "128M",
         "--size-only",
         "--stats", "2s",
@@ -8524,9 +8529,43 @@ def _start_glm53_maya_server_on_30000(download_only: bool = False):
             start_new_session=True,
         )
 
+    # 计算权重总体积（用于显示真实磁盘装填进度，避免显存预分配完后进度条长时间停在 99%）
+    total_pack_gb = 0.0
+    try:
+        for _rt, _, _fns in os.walk(target_dir):
+            for _fn in _fns:
+                if _fn.endswith((".safetensors", ".gguf")):
+                    total_pack_gb += os.path.getsize(os.path.join(_rt, _fn)) / (1024.0 ** 3)
+    except Exception:
+        pass
+    if total_pack_gb < 20.0:
+        total_pack_gb = 155.5 if tier == "4.05" else (145.0 if tier == "3.70" else 122.0)
+
+    def _read_maya_io_bytes() -> int:
+        try:
+            pids = subprocess.getoutput("pgrep -x maya 2>/dev/null").split()
+            best = 0
+            for pid_s in pids:
+                io_p = f"/proc/{pid_s}/io"
+                if not os.path.isfile(io_p):
+                    continue
+                rb = rc = 0
+                with open(io_p, "r", encoding="utf-8", errors="ignore") as f_io:
+                    for ln_io in f_io:
+                        if ln_io.startswith("read_bytes:"):
+                            rb = int(ln_io.split(":", 1)[1].strip())
+                        elif ln_io.startswith("rchar:"):
+                            rc = int(ln_io.split(":", 1)[1].strip())
+                best = max(best, rb, rc)
+            return best
+        except Exception:
+            return 0
+
     t_load0 = time.time()
     last_log_ts = 0.0
-    while time.time() - t_load0 < 600:
+    prev_io_bytes = 0
+    prev_io_ts = t_load0
+    while time.time() - t_load0 < 900:
         if proc.poll() is not None:
             tail = subprocess.getoutput("tail -n 50 /content/maya_server.log")
             raise RuntimeError(f"Project Maya 服务异常退出:\n{tail}")
@@ -8554,14 +8593,24 @@ def _start_glm53_maya_server_on_30000(download_only: bool = False):
             try:
                 u_s = subprocess.getoutput("nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null").strip().splitlines()[0]
                 used_gb = float(u_s) / 1024.0
-                pct = min(99, max(5, int((used_gb / max(1.0, vram_gb * 0.94)) * 100)))
-                log(f"[显存装载] GLM-5.3-Flash(321B·{tier}bpw): {pct}% ({used_gb:.1f}/{vram_gb:.1f} GiB VRAM, 正在预热专家权重... {int(now-t_load0)}s)")
+                cur_io = _read_maya_io_bytes()
+                dt_io = max(0.5, now - prev_io_ts)
+                spd_mbs = max(0.0, (cur_io - prev_io_bytes) / dt_io / (1024.0 ** 2)) if prev_io_bytes > 0 else 0.0
+                prev_io_bytes, prev_io_ts = cur_io, now
+                read_gb = cur_io / (1024.0 ** 3)
+                if read_gb >= 0.5:
+                    pct = min(99, max(5, int((read_gb / max(1.0, total_pack_gb)) * 100)))
+                    spd_txt = f"{spd_mbs:.0f} MiB/s" if spd_mbs >= 1.0 else "编译图/预热中"
+                    log(f"[显存装载] GLM-5.3-Flash(321B·{tier}bpw): {pct}% ({read_gb:.1f}/{total_pack_gb:.1f} GiB 权重, {spd_txt} · VRAM {used_gb:.1f}/{vram_gb:.1f}G · {int(now-t_load0)}s)")
+                else:
+                    pct = min(15, max(3, int((used_gb / max(1.0, vram_gb)) * 15)))
+                    log(f"[显存装载] GLM-5.3-Flash(321B·{tier}bpw): {pct}% ({used_gb:.1f}/{vram_gb:.1f} GiB VRAM, 正在初始化视觉与显存池... {int(now-t_load0)}s)")
             except Exception:
                 pass
         time.sleep(2.0)
 
     tail = subprocess.getoutput("tail -n 50 /content/maya_server.log")
-    raise TimeoutError(f"等待 GLM-5.3-Flash (Project Maya) 启动超时 (600s):\n{tail}")
+    raise TimeoutError(f"等待 GLM-5.3-Flash (Project Maya) 启动超时 (900s):\n{tail}")
 
 
 
@@ -9509,6 +9558,7 @@ def mount_google_drive_native(session_name: str) -> bool:
 
     try:
         s = state.get_session(session_name)
+        _ensure_session_kernel_id(state, s)
 
         def _on_k_started(kid):
             s.kernel_id = kid
@@ -9665,12 +9715,78 @@ print('DRIVE_ROOT_READY:/content/drive/MyDrive/models')
             pass
 
 
+def _ensure_session_kernel_id(state_obj, sess_obj) -> Optional[str]:
+    """优先复用远端已存在的 Jupyter Kernel，避免新建冗余内核占用 RAM"""
+    try:
+        import urllib.parse as _up
+        import urllib.request as _ur
+        base_url = str(getattr(sess_obj, "url", "") or "").rstrip("/")
+        token = str(getattr(sess_obj, "token", "") or "")
+        if not base_url or not token:
+            return getattr(sess_obj, "kernel_id", None)
+        q_url = f"{base_url}/api/kernels?colab-runtime-proxy-token={_up.quote(token)}"
+        req = _ur.Request(
+            q_url,
+            headers={
+                "X-Colab-Client-Agent": "colab-cli",
+                "X-Colab-Runtime-Proxy-Token": token,
+            },
+        )
+        with _ur.urlopen(req, timeout=5) as resp:
+            kernels = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(kernels, list) and kernels:
+            live_ids = [str(k.get("id") or "") for k in kernels if isinstance(k, dict) and k.get("id")]
+            cur_kid = getattr(sess_obj, "kernel_id", None)
+            if cur_kid and cur_kid in live_ids:
+                return cur_kid
+            chosen = None
+            for k in kernels:
+                if isinstance(k, dict) and k.get("id") and str(k.get("execution_state") or "").lower() in ("idle", "busy"):
+                    chosen = str(k["id"])
+                    break
+            if not chosen and live_ids:
+                chosen = live_ids[0]
+            if chosen:
+                sess_obj.kernel_id = chosen
+                try:
+                    state_obj.store.add(sess_obj)
+                except Exception:
+                    pass
+                return chosen
+        elif isinstance(kernels, list) and len(kernels) == 0:
+            if getattr(sess_obj, "kernel_id", None):
+                sess_obj.kernel_id = None
+                try:
+                    state_obj.store.add(sess_obj)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return getattr(sess_obj, "kernel_id", None)
+
+
 def show_remote_status(session_name: str):
     """查询并打印远端 Colab G4 实例的显存 (VRAM)、系统内存 (RAM)、内存盘 (/dev/shm)、本地硬盘 (/content) 及云盘 (Google Drive) 占用"""
     from colab_cli.common import state
     from colab_cli.runtime import ColabRuntime
 
     s = state.get_session(session_name)
+    _ensure_session_kernel_id(state, s)
+
+    def _on_k_started(kid):
+        s.kernel_id = kid
+        try:
+            state.store.add(s)
+        except Exception:
+            pass
+
+    def _on_s_started(sid):
+        s.session_id = sid
+        try:
+            state.store.add(s)
+        except Exception:
+            pass
+
     runtime = ColabRuntime(
         s.url,
         s.token,
@@ -9678,6 +9794,8 @@ def show_remote_status(session_name: str):
         history=state.history,
         kernel_id=s.kernel_id,
         session_id=s.session_id,
+        on_kernel_started=_on_k_started,
+        on_session_started=_on_s_started,
     )
     status_code = """
 import os, re, shutil, subprocess
@@ -9851,10 +9969,34 @@ def run_local_proxy_daemon(port: int = 30000):
             target_url = f"{upstream}{req_path}"
             cl = int(self.headers.get("Content-Length", "0") or "0")
             req_body = self.rfile.read(cl) if cl > 0 else None
+
+            # 兼容 DeepSeek Harness (dsh) / 部分 Agent 客户端默认把 max_tokens 填成 128000，导致 prompt + max_tokens > 131072 触发 400 报错
+            is_gen_json = (
+                self.command == "POST"
+                and req_body
+                and any(req_path.split("?")[0].endswith(ep) for ep in ("/chat/completions", "/messages", "/responses", "/completions"))
+            )
+            parsed_req_json = None
+            if is_gen_json:
+                try:
+                    parsed_req_json = json.loads(req_body.decode("utf-8"))
+                    if isinstance(parsed_req_json, dict):
+                        changed_mt = False
+                        for mk in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                            mv = parsed_req_json.get(mk)
+                            if isinstance(mv, int) and mv > 32768:
+                                parsed_req_json[mk] = 32768
+                                changed_mt = True
+                        if changed_mt:
+                            req_body = json.dumps(parsed_req_json, ensure_ascii=False).encode("utf-8")
+                except Exception:
+                    parsed_req_json = None
+
             fwd_headers = {
                 k: v for k, v in self.headers.items()
-                if k.lower() not in ("host", "content-length", "transfer-encoding", "connection", "authorization")
+                if k.lower() not in ("host", "content-length", "transfer-encoding", "connection", "authorization", "accept-encoding")
             }
+            fwd_headers["Accept-Encoding"] = "identity"
             fwd_headers["User-Agent"] = "ColabLocalGateway/1.0"
             # 本机回环网关 (127.0.0.1:30000) 自动注入当前生效的 API Key，同时兼容 OpenAI Bearer 与 Claude Code x-api-key
             api_key = cfg.get("api_key") or "sk-colab-ed28e54eb298d0c1"
@@ -9864,23 +10006,67 @@ def run_local_proxy_daemon(port: int = 30000):
 
             opener_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             opener_sys = urllib.request.build_opener()
-            try:
+
+            def _open_upstream(body_bytes):
                 last_net_err = None
-                resp = None
                 for attempt_idx, cur_opener in enumerate((opener_direct, opener_sys, opener_direct)):
                     try:
-                        req_try = urllib.request.Request(target_url, data=req_body, headers=dict(fwd_headers), method=self.command)
-                        resp = cur_opener.open(req_try, timeout=600)
-                        break
+                        req_try = urllib.request.Request(target_url, data=body_bytes, headers=dict(fwd_headers), method=self.command)
+                        return cur_opener.open(req_try, timeout=600)
                     except urllib.error.HTTPError:
                         raise
                     except Exception as net_ex:
                         last_net_err = net_ex
                         if attempt_idx < 2:
                             time.sleep(0.8)
-                if resp is None:
-                    raise last_net_err or RuntimeError("Upstream tunnel connection failed")
+                raise last_net_err or RuntimeError("Upstream tunnel connection failed")
+
+            try:
+                try:
+                    resp = _open_upstream(req_body)
+                except urllib.error.HTTPError as he_first:
+                    # 精准兜底：当长对话触发 context_length_exceeded（prompt + max_tokens > ctx）时，按上游真实剩余窗口自动收缩 max_tokens 并无感重试一次
+                    if he_first.code == 400 and isinstance(parsed_req_json, dict):
+                        err_bytes = he_first.read()
+                        err_txt = err_bytes.decode("utf-8", errors="replace")
+                        m_ctx = re.search(r"maximum context length is (\d+) tokens.*?prompt \((\d+) tokens\)", err_txt, re.I | re.S)
+                        if m_ctx:
+                            ctx_max_n = int(m_ctx.group(1))
+                            prompt_n = int(m_ctx.group(2))
+                            safe_out = ctx_max_n - prompt_n - 64
+                            if safe_out >= 128:
+                                updated_mt = False
+                                for mk in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                                    if mk in parsed_req_json:
+                                        parsed_req_json[mk] = safe_out
+                                        updated_mt = True
+                                if not updated_mt:
+                                    parsed_req_json["max_tokens"] = safe_out
+                                retry_body = json.dumps(parsed_req_json, ensure_ascii=False).encode("utf-8")
+                                resp = _open_upstream(retry_body)
+                            else:
+                                self.send_response(400)
+                                self.send_header("Content-Type", he_first.headers.get("Content-Type", "application/json"))
+                                self.send_header("Access-Control-Allow-Origin", "*")
+                                self.send_header("Content-Length", str(len(err_bytes)))
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                self.wfile.write(err_bytes)
+                                return
+                        else:
+                            self.send_response(400)
+                            self.send_header("Content-Type", he_first.headers.get("Content-Type", "application/json"))
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Content-Length", str(len(err_bytes)))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(err_bytes)
+                            return
+                    else:
+                        raise
                 with resp:
+                    resp_ce = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                    need_gunzip = (resp_ce == "gzip")
                     self.send_response(resp.status)
                     is_chunked = False
                     for hk, hv in resp.headers.items():
@@ -9888,11 +10074,12 @@ def run_local_proxy_daemon(port: int = 30000):
                         if hkl in (
                             "transfer-encoding",
                             "connection",
-                            "content-encoding",
                             "date",
                             "server",
                             "access-control-allow-origin",
                         ):
+                            continue
+                        if need_gunzip and hkl in ("content-encoding", "content-length"):
                             continue
                         if hkl == "content-type" and "text/event-stream" in hv.lower():
                             is_chunked = True
@@ -9900,6 +10087,10 @@ def run_local_proxy_daemon(port: int = 30000):
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    decomp = None
+                    if need_gunzip:
+                        import zlib as _zlib
+                        decomp = _zlib.decompressobj(16 + _zlib.MAX_WBITS)
                     while True:
                         if is_chunked and hasattr(resp, "read1"):
                             chunk = resp.read1(4096)
@@ -9907,9 +10098,15 @@ def run_local_proxy_daemon(port: int = 30000):
                             chunk = resp.read(4096 if is_chunked else 262144)
                         if not chunk:
                             break
-                        self.wfile.write(chunk)
-                        if is_chunked:
-                            self.wfile.flush()
+                        out_chunk = decomp.decompress(chunk) if decomp is not None else chunk
+                        if out_chunk:
+                            self.wfile.write(out_chunk)
+                            if is_chunked:
+                                self.wfile.flush()
+                    if decomp is not None:
+                        tail_chunk = decomp.flush()
+                        if tail_chunk:
+                            self.wfile.write(tail_chunk)
                     self.wfile.flush()
             except urllib.error.HTTPError as he:
                 # 兼容 Claude Code 调用 /v1/messages/count_tokens 时部分引擎返回 404 的情况：自动本地平滑估算，避免客户端报错
@@ -9925,8 +10122,19 @@ def run_local_proxy_daemon(port: int = 30000):
                     self.wfile.write(ok_body)
                     return
                 err_body = he.read()
-                self.send_response(he.code)
-                self.send_header("Content-Type", he.headers.get("Content-Type", "application/json"))
+                if he.code == 530 and b"1033" in err_body:
+                    err_body = json.dumps({
+                        "error": {
+                            "message": "当前 Colab 实例或 Cloudflare 隧道已离线 (530/1033)，请在控制台重新一键开机。",
+                            "type": "tunnel_offline",
+                            "code": 530,
+                        }
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                else:
+                    self.send_response(he.code)
+                    self.send_header("Content-Type", he.headers.get("Content-Type", "application/json"))
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Content-Length", str(len(err_body)))
                 self.send_header("Connection", "close")
@@ -9956,9 +10164,16 @@ def run_local_proxy_daemon(port: int = 30000):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+    def _local_host_id() -> str:
+        import socket
+        return (os.environ.get("EASYCOLAB_HOST_ID") or socket.gethostname() or "local").strip()
+
     def _keepalive_loop():
-        """定期检查闲置超时（自动释放实例省算力）或在活跃期内发送 Jupyter 内核保活心跳"""
+        """定期检查本机归属会话的闲置超时（自动释放实例省算力）或在活跃期内发送 Jupyter 内核保活心跳。
+        严格防跨机误杀：Mac 与 Unraid 共用账号时，绝不关闭或打扰另一台机器启动的 Colab 会话。
+        """
         colab_bin = find_colab_bin()
+        my_host = _local_host_id()
         last_hb = 0.0
         while True:
             time.sleep(60)
@@ -9973,40 +10188,62 @@ def run_local_proxy_daemon(port: int = 30000):
                     save_local_endpoint_config({"last_activity_ts": now})
                     continue
 
+                owned_sess = str(cfg.get("owned_session_name") or "").strip()
+                owner_h = str(cfg.get("owner_host") or "").strip()
+                if not owned_sess or owner_h != my_host:
+                    continue
+
                 from colab_cli.common import state
                 from colab_cli.runtime import ColabRuntime
                 local_sessions = state.store.list()
-                if not local_sessions:
+                if not local_sessions or owned_sess not in local_sessions:
                     continue
 
                 if idle_mins > 0 and (now - last_act) >= idle_mins * 60:
-                    for s_name in list(local_sessions.keys()):
-                        subprocess.run([colab_bin, "stop", "-s", s_name], check=False)
+                    subprocess.run([colab_bin, "stop", "-s", owned_sess], check=False)
+                    save_local_endpoint_config({"owned_session_name": "", "tunnel_url": "", "deploying": False})
                     continue
 
                 if now - last_hb >= 180:
                     last_hb = now
-                    for s in list(local_sessions.values()):
-                        rt = ColabRuntime(
-                            s.url,
-                            s.token,
-                            session_name=s.name,
-                            history=state.history,
-                            kernel_id=s.kernel_id,
-                            session_id=s.session_id,
-                        )
+                    s = state.get_session(owned_sess, ignore_missing_session=True)
+                    if not s:
+                        continue
+                    _ensure_session_kernel_id(state, s)
+
+                    def _on_hb_k(kid):
+                        s.kernel_id = kid
                         try:
-                            _kc_mgr = getattr(rt.kernel_client, "_manager", None)
-                            if _kc_mgr is not None and hasattr(_kc_mgr, "client") and hasattr(_kc_mgr.client, "connection_ready"):
-                                _kc_mgr.client.connection_ready.wait(timeout=10)
-                            rt.execute_code("1", allow_stdin=False, timeout=10)
-                        finally:
+                            state.store.add(s)
+                        except Exception:
+                            pass
+
+                    rt = ColabRuntime(
+                        s.url,
+                        s.token,
+                        session_name=s.name,
+                        history=state.history,
+                        kernel_id=s.kernel_id,
+                        session_id=s.session_id,
+                        on_kernel_started=_on_hb_k,
+                    )
+                    try:
+                        _kc_mgr = getattr(rt.kernel_client, "_manager", None)
+                        if _kc_mgr is not None and hasattr(_kc_mgr, "client") and hasattr(_kc_mgr.client, "connection_ready"):
+                            _kc_mgr.client.connection_ready.wait(timeout=10)
+                        rt.execute_code("1", allow_stdin=False, timeout=10)
+                    finally:
+                        try:
                             rt.stop()
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
     __import__("threading").Thread(target=_keepalive_loop, daemon=True).start()
-    server = ThreadingHTTPServer(("127.0.0.1", port), _DynamicTunnelProxyHandler)
+    proxy_host = os.environ.get("EASYCOLAB_PROXY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    ThreadingHTTPServer.allow_reuse_address = True
+    server = ThreadingHTTPServer((proxy_host, port), _DynamicTunnelProxyHandler)
     server.serve_forever()
 
 
@@ -10123,11 +10360,14 @@ def run_local_wizard():
                             print(f"TUNNEL_BASE_URL={tun_u}/v1")
                             print(f"API_KEY={api_key}")
                             print(f"MODEL_ID={hf_repo or model_folder}")
+                            import socket as _sock_own
                             save_local_endpoint_config({
                                 "api_key": api_key,
                                 "tunnel_url": tun_u,
                                 "model_id": hf_repo or model_folder,
                                 "model_folder": model_folder,
+                                "owned_session_name": session_name,
+                                "owner_host": (os.environ.get("EASYCOLAB_HOST_ID") or _sock_own.gethostname() or "local").strip(),
                                 "last_activity_ts": time.time(),
                                 "deploying": False,
                             })
@@ -10135,7 +10375,9 @@ def run_local_wizard():
             except Exception:
                 pass
 
-    save_local_endpoint_config({"last_activity_ts": time.time(), "deploying": True})
+    import socket as _sock_own0
+    _my_host_id = (os.environ.get("EASYCOLAB_HOST_ID") or _sock_own0.gethostname() or "local").strip()
+    save_local_endpoint_config({"last_activity_ts": time.time(), "deploying": True, "owned_session_name": session_name, "owner_host": _my_host_id})
 
     def _allocate_colab_session(sess_id: str) -> None:
         import random
@@ -10292,6 +10534,8 @@ def run_local_wizard():
             "recavsr_tunnel_url": "",
             "model_id": hf_repo or model_folder,
             "model_folder": model_folder,
+            "owned_session_name": session_name,
+            "owner_host": _my_host_id,
             "last_activity_ts": time.time(),
             "deploying": False,
         })

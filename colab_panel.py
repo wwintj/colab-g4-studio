@@ -54,14 +54,24 @@ _LOCAL_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({
 
 BASE_DIR = Path(__file__).resolve().parent
 DEPLOY_SCRIPT = BASE_DIR / "deploy_colab_model.py"
-COLAB_BIN = BASE_DIR / ".venv" / "bin" / "colab"
-PYTHON_BIN = BASE_DIR / ".venv" / "bin" / "python"
+TG_BOT_SCRIPT = BASE_DIR / "tg_bot.py"
+TG_CONFIG_FILE = BASE_DIR / ".tg_bot_config.json"
+TG_STATUS_FILE = BASE_DIR / ".tg_bot_status.json"
+_VENV_COLAB = BASE_DIR / ".venv" / "bin" / "colab"
+_VENV_PYTHON = BASE_DIR / ".venv" / "bin" / "python"
+COLAB_BIN = _VENV_COLAB if _VENV_COLAB.exists() else Path(shutil.which("colab") or str(_VENV_COLAB))
+PYTHON_BIN = _VENV_PYTHON if _VENV_PYTHON.exists() else Path(sys.executable)
 ENDPOINT_FILE = BASE_DIR / ".colab_endpoint.json"
 CUSTOM_MODELS_FILE = BASE_DIR / ".custom_hf_models.json"
 ACCOUNTS_FILE = BASE_DIR / ".colab_accounts.json"
 
 
 def _load_configured_local_movies_dir() -> Path:
+    env_out = os.environ.get("EASYCOLAB_OUTPUT_DIR", "").strip()
+    if env_out:
+        ep = Path(os.path.expanduser(env_out)).resolve()
+        ep.mkdir(parents=True, exist_ok=True)
+        return ep
     default_p = Path.home() / "Movies" / "EasyColab"
     try:
         if ENDPOINT_FILE.is_file():
@@ -79,6 +89,10 @@ def _load_configured_local_movies_dir() -> Path:
 
 def _format_display_save_dir(p: Path) -> str:
     try:
+        disp_env = os.environ.get("EASYCOLAB_OUTPUT_DISPLAY_DIR", "").strip()
+        out_env = os.environ.get("EASYCOLAB_OUTPUT_DIR", "").strip()
+        if disp_env and out_env and p.resolve() == Path(os.path.expanduser(out_env)).resolve():
+            return disp_env
         home_s = str(Path.home().resolve())
         p_s = str(p.resolve())
         if p_s == home_s:
@@ -122,6 +136,7 @@ def _set_local_movies_dir(new_dir_str: str) -> Path:
     return cand
 
 
+PANEL_HOST = os.environ.get("EASYCOLAB_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PANEL_PORT = int(os.environ.get("COLAB_PANEL_PORT", "18080"))
 _HF_TRENDING_CACHE: Dict[str, Any] = {}
 
@@ -1438,12 +1453,72 @@ def _list_active_sessions(force: bool = False) -> List[Dict[str, str]]:
             return []
 
 
+_METRICS_PROBE_LOCK = threading.Lock()
+
+
+def _ensure_session_kernel_id(state_obj, sess_obj) -> Optional[str]:
+    """确保复用远端现存 Jupyter Kernel 并持久化 kernel_id，彻底杜绝多端轮询反复创建僵尸内核导致 OOM"""
+    try:
+        base_url = str(getattr(sess_obj, "url", "") or "").rstrip("/")
+        token = str(getattr(sess_obj, "token", "") or "")
+        if not base_url or not token:
+            return getattr(sess_obj, "kernel_id", None)
+        q_url = f"{base_url}/api/kernels?colab-runtime-proxy-token={urllib.parse.quote(token)}"
+        req = urllib.request.Request(
+            q_url,
+            headers={
+                "X-Colab-Client-Agent": "colab-cli",
+                "X-Colab-Runtime-Proxy-Token": token,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            kernels = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(kernels, list) and kernels:
+            live_ids = [str(k.get("id") or "") for k in kernels if isinstance(k, dict) and k.get("id")]
+            cur_kid = getattr(sess_obj, "kernel_id", None)
+            if cur_kid and cur_kid in live_ids:
+                return cur_kid
+            chosen = None
+            for k in kernels:
+                if isinstance(k, dict) and k.get("id") and str(k.get("execution_state") or "").lower() in ("idle", "busy"):
+                    chosen = str(k["id"])
+                    break
+            if not chosen and live_ids:
+                chosen = live_ids[0]
+            if chosen:
+                sess_obj.kernel_id = chosen
+                try:
+                    state_obj.store.add(sess_obj)
+                except Exception:
+                    pass
+                return chosen
+        elif isinstance(kernels, list) and len(kernels) == 0:
+            if getattr(sess_obj, "kernel_id", None):
+                sess_obj.kernel_id = None
+                try:
+                    state_obj.store.add(sess_obj)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return getattr(sess_obj, "kernel_id", None)
+
+
 def _query_remote_metrics(session_name: str) -> Dict[str, Any]:
     """在远端 Colab 实例中执行轻量采集脚本，返回 JSON 结构化硬件与目录数据"""
     from colab_cli.common import state
     from colab_cli.runtime import ColabRuntime
 
     s = state.get_session(session_name)
+    _ensure_session_kernel_id(state, s)
+
+    def _on_k_started(kid: str):
+        s.kernel_id = kid
+        try:
+            state.store.add(s)
+        except Exception:
+            pass
+
     runtime = ColabRuntime(
         s.url,
         s.token,
@@ -1451,6 +1526,7 @@ def _query_remote_metrics(session_name: str) -> Dict[str, Any]:
         history=state.history,
         kernel_id=s.kernel_id,
         session_id=None,
+        on_kernel_started=_on_k_started,
     )
     probe_code = """
 import json, os, re, shutil, subprocess
@@ -1648,7 +1724,10 @@ print("PANEL_JSON_START:" + json.dumps(res, ensure_ascii=False) + ":PANEL_JSON_E
             return data
         raise RuntimeError(f"未解析到监控数据: {full_text[:200]}")
     finally:
-        runtime.stop()
+        try:
+            runtime.stop()
+        except Exception:
+            pass
 
 
 def _is_deploy_pid_alive(pid: int) -> bool:
@@ -2835,6 +2914,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
   <div class="btn-group" style="align-items:center;gap:8px;flex-wrap:nowrap;">
     <button class="btn-outline" onclick="openAccountModal()" id="btnAccountSwitch" title="切换或管理 Google Colab 算力账户" style="height:32px;padding:0 12px;border-radius:8px;border-color:rgba(59,130,246,0.5);color:#93c5fd;font-size:12.5px;font-weight:700;">👤 <span id="headerAccountLabel">账户</span> ▾</button>
+    <button class="btn-outline" onclick="openTgBotModal()" id="btnOpenTgModal" title="配置 24×7 Telegram 遥控机器人（支持本地 telegram-bot-api 2GB 无损直发、开关机/抢卡通知与成品自动推送）" style="height:32px;padding:0 11px;border-radius:8px;border-color:rgba(56,189,248,0.55);background:rgba(14,165,233,0.14);color:#7dd3fc;font-size:12.5px;font-weight:700;white-space:nowrap;">🤖 <span id="headerTgDot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#64748b;margin-right:2px;vertical-align:middle;"></span>TG</button>
     <button class="btn-outline" onclick="openApiConfigModal()" id="btnOpenApiModal" title="查看并复制 OpenAI 兼容 API 接入参数 (本机永久固定 URL / 公网 Tunnel URL / API Key / Model ID)" style="height:32px;padding:0 12px;border-radius:8px;border-color:rgba(168,85,247,0.55);background:rgba(168,85,247,0.14);color:#e9d5ff;font-size:12.5px;font-weight:700;">🔗 API</button>
     <button class="btn-outline" onclick="togglePageWidthMode()" id="btnPageWidthToggle" title="一键切换全屏自适应宽度 / 1200px 居中显示（自动记住偏好）" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(56,189,248,0.5);background:rgba(56,189,248,0.12);color:#7dd3fc;font-size:12px;font-weight:700;white-space:nowrap;">⤢ 全屏</button>
     <button class="btn-outline" onclick="refreshStatus(true)" id="btnRefresh" style="height:32px;width:92px;padding:0;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;">🔄 刷新</button>
@@ -2938,6 +3018,553 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
       <pre id="claudeCodeSnippet" style="margin:0;padding:8px 10px;border-radius:7px;background:#020617;border:1px solid #334155;color:#cbd5e1;font-family:'SF Mono',Menlo,monospace;font-size:11.5px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;">ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="sk-colab-ed28e54eb298d0c1" ANTHROPIC_MODEL="glm-5.3-flash-uncensored-4.05bpw" claude</pre>
+    </div>
+  </div>
+</div>
+
+<!-- 连续多轮普通对话弹窗（DeepSeek 风格双栏：左侧新会话+历史会话列表，右侧流式对话+深度思考+附图） -->
+<style>
+  #freeChatModal .fc-box {
+    width: min(1180px, 95vw);
+    height: min(88vh, 880px);
+    background: #0f172a;
+    border: 1.5px solid rgba(56,189,248,0.48);
+    border-radius: 16px;
+    box-shadow: 0 28px 80px rgba(0,0,0,0.9);
+    display: flex;
+    flex-direction: row;
+    overflow: hidden;
+  }
+  /* 左侧边栏（参考 DeepSeek：左上角「开启新对话」，下面按时间分组会话列表） */
+  #freeChatModal .fc-sidebar {
+    width: 260px;
+    flex-shrink: 0;
+    background: #111827;
+    border-right: 1px solid #1f2937;
+    display: flex;
+    flex-direction: column;
+    transition: width 0.18s ease, opacity 0.18s ease;
+    overflow: hidden;
+  }
+  #freeChatModal .fc-sidebar.collapsed {
+    width: 0;
+    border-right: none;
+    opacity: 0;
+    pointer-events: none;
+  }
+  #freeChatModal .fc-side-top {
+    padding: 14px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    border-bottom: 1px solid rgba(51,65,85,0.5);
+    flex-shrink: 0;
+  }
+  #freeChatModal .fc-new-btn {
+    width: 100%;
+    height: 38px;
+    border-radius: 11px;
+    border: 1px solid rgba(59,130,246,0.55);
+    background: rgba(37,99,235,0.2);
+    color: #dbeafe;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  #freeChatModal .fc-new-btn:hover {
+    background: rgba(37,99,235,0.34);
+    border-color: #60a5fa;
+    color: #fff;
+  }
+  #freeChatModal .fc-search {
+    width: 100%;
+    height: 30px;
+    box-sizing: border-box;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid #1f2937;
+    background: #0b1120;
+    color: #cbd5e1;
+    font-size: 12px;
+    outline: none;
+  }
+  #freeChatModal .fc-search:focus { border-color: #38bdf8; }
+  #freeChatModal .fc-sess-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  #freeChatModal .fc-group-lbl {
+    font-size: 11px;
+    font-weight: 700;
+    color: #64748b;
+    padding: 8px 8px 4px;
+    user-select: none;
+  }
+  #freeChatModal .fc-sess-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    color: #cbd5e1;
+    font-size: 12.5px;
+    border: 1px solid transparent;
+    transition: background 0.12s, border-color 0.12s;
+    position: relative;
+  }
+  #freeChatModal .fc-sess-item:hover {
+    background: rgba(30,41,59,0.75);
+    color: #f8fafc;
+  }
+  #freeChatModal .fc-sess-item.active {
+    background: rgba(37,99,235,0.22);
+    border-color: rgba(96,165,250,0.4);
+    color: #eff6ff;
+    font-weight: 700;
+  }
+  #freeChatModal .fc-sess-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #freeChatModal .fc-sess-age {
+    font-size: 11px;
+    color: #64748b;
+    flex-shrink: 0;
+  }
+  #freeChatModal .fc-sess-item:hover .fc-sess-age { display: none; }
+  #freeChatModal .fc-sess-acts {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  #freeChatModal .fc-sess-item:hover .fc-sess-acts {
+    display: inline-flex;
+  }
+  #freeChatModal .fc-sess-act {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 11.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  #freeChatModal .fc-sess-act:hover { background: rgba(148,163,184,0.18); color: #f8fafc; }
+  #freeChatModal .fc-sess-act.del:hover { background: rgba(239,68,68,0.22); color: #fca5a5; }
+  #freeChatModal .fc-side-foot {
+    padding: 9px 12px;
+    border-top: 1px solid rgba(51,65,85,0.5);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: #64748b;
+    flex-shrink: 0;
+  }
+  /* 右侧主聊天区 */
+  #freeChatModal .fc-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: #0b1120;
+  }
+  #freeChatModal .fc-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 18px;
+    background: rgba(15,23,42,0.9);
+    border-bottom: 1px solid #1e293b;
+    flex-shrink: 0;
+  }
+  #freeChatModal .fc-messages {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 20px 24px 14px;
+    display: flex;
+    flex-direction: column;
+  }
+  #freeChatModal .fc-thread {
+    width: 100%;
+    max-width: 790px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    flex: 1 1 auto;
+  }
+  #freeChatModal .fc-row { display: flex; flex-direction: column; max-width: 88%; }
+  #freeChatModal .fc-row.user { align-self: flex-end; align-items: flex-end; }
+  #freeChatModal .fc-row.assistant { align-self: flex-start; align-items: flex-start; max-width: 100%; width: 100%; }
+  #freeChatModal .fc-bubble {
+    padding: 11px 15px;
+    border-radius: 16px;
+    font-size: 14px;
+    line-height: 1.7;
+    word-break: break-word;
+    color: #f1f5f9;
+  }
+  #freeChatModal .fc-row.user .fc-bubble {
+    background: #1e3a5f;
+    border: 1px solid rgba(96,165,250,0.32);
+    border-bottom-right-radius: 5px;
+    white-space: pre-wrap;
+  }
+  #freeChatModal .fc-row.assistant .fc-bubble {
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  #freeChatModal .fc-asst-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #93c5fd;
+  }
+  #freeChatModal .fc-think {
+    margin-bottom: 10px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(30,41,59,0.58);
+    border-left: 2.5px solid #6366f1;
+    font-size: 12.5px;
+    color: #94a3b8;
+  }
+  #freeChatModal .fc-think summary {
+    cursor: pointer;
+    user-select: none;
+    font-weight: 700;
+    color: #a5b4fc;
+    outline: none;
+  }
+  #freeChatModal .fc-think-body {
+    margin-top: 6px;
+    white-space: pre-wrap;
+    line-height: 1.6;
+    max-height: 260px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  #freeChatModal .fc-md p { margin: 0 0 9px 0; }
+  #freeChatModal .fc-md p:last-child { margin-bottom: 0; }
+  #freeChatModal .fc-md ul, #freeChatModal .fc-md ol { margin: 4px 0 9px 20px; padding: 0; }
+  #freeChatModal .fc-md li { margin-bottom: 4px; }
+  #freeChatModal .fc-md h1, #freeChatModal .fc-md h2, #freeChatModal .fc-md h3 { margin: 12px 0 6px; font-size: 15px; color: #bae6fd; }
+  #freeChatModal .fc-md code {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(30,41,59,0.9);
+    border: 1px solid #334155;
+    font-family: 'SF Mono', Menlo, monospace;
+    font-size: 12.5px;
+    color: #fde68a;
+  }
+  #freeChatModal .fc-code-wrap {
+    margin: 9px 0;
+    border-radius: 10px;
+    border: 1px solid #1e293b;
+    background: #020617;
+    overflow: hidden;
+  }
+  #freeChatModal .fc-code-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 11px;
+    background: #111827;
+    border-bottom: 1px solid #1f2937;
+    font-size: 11px;
+    color: #94a3b8;
+  }
+  #freeChatModal .fc-code-wrap pre {
+    margin: 0;
+    padding: 11px 13px;
+    overflow-x: auto;
+    font-family: 'SF Mono', Menlo, monospace;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #e2e8f0;
+  }
+  #freeChatModal .fc-code-wrap pre code { padding: 0; background: none; border: none; color: inherit; }
+  #freeChatModal .fc-imgs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  #freeChatModal .fc-imgs img {
+    max-width: 180px;
+    max-height: 180px;
+    border-radius: 9px;
+    border: 1px solid rgba(255,255,255,0.22);
+    object-fit: cover;
+    cursor: pointer;
+  }
+  #freeChatModal .fc-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding-left: 4px;
+    font-size: 11px;
+    color: #64748b;
+    flex-wrap: wrap;
+  }
+  #freeChatModal .fc-act-btn {
+    padding: 3px 9px;
+    border-radius: 6px;
+    border: 1px solid #1e293b;
+    background: rgba(30,41,59,0.75);
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #freeChatModal .fc-act-btn:hover { border-color: #38bdf8; color: #e0f2fe; }
+  /* DeepSeek 风格底部悬浮圆角输入卡片 */
+  #freeChatModal .fc-composer-wrap {
+    padding: 8px 24px 16px;
+    flex-shrink: 0;
+    background: linear-gradient(180deg, rgba(11,17,32,0), #0b1120 26%);
+  }
+  #freeChatModal .fc-composer-card {
+    width: 100%;
+    max-width: 790px;
+    margin: 0 auto;
+    background: #172033;
+    border: 1px solid #334155;
+    border-radius: 18px;
+    padding: 10px 13px 9px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.15s;
+  }
+  #freeChatModal .fc-composer-card:focus-within { border-color: #3b82f6; }
+  #freeChatModal .fc-composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  #freeChatModal .fc-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid #334155;
+    background: #0f172a;
+    color: #94a3b8;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    user-select: none;
+    transition: all 0.15s;
+  }
+  #freeChatModal .fc-pill:hover { border-color: #60a5fa; color: #e2e8f0; }
+  #freeChatModal .fc-pill.on {
+    border-color: rgba(168,85,247,0.75);
+    background: rgba(168,85,247,0.22);
+    color: #e9d5ff;
+  }
+  #freeChatModal .fc-send-circle {
+    height: 32px;
+    min-width: 36px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: none;
+    background: #2563eb;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: background 0.15s;
+  }
+  #freeChatModal .fc-send-circle:hover { background: #3b82f6; }
+  #freeChatModal .fc-send-circle.stop { background: #dc2626; }
+  #freeChatModal .fc-send-circle.stop:hover { background: #ef4444; }
+  #freeChatModal .fc-empty {
+    margin: auto;
+    text-align: center;
+    max-width: 580px;
+    padding: 30px 16px;
+    color: #94a3b8;
+  }
+  #freeChatModal .fc-chip {
+    padding: 9px 13px;
+    border-radius: 12px;
+    border: 1px solid #1e293b;
+    background: #141c2f;
+    color: #cbd5e1;
+    font-size: 12.5px;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  #freeChatModal .fc-chip:hover { border-color: #38bdf8; background: rgba(56,189,248,0.12); color: #f8fafc; }
+  @media (max-width: 780px) {
+    #freeChatModal .fc-sidebar { width: 205px; }
+    #freeChatModal .fc-messages { padding: 14px 12px; }
+    #freeChatModal .fc-composer-wrap { padding: 6px 12px 12px; }
+  }
+</style>
+<div id="freeChatModal" onclick="if(event.target===this)closeFreeChatModal()" style="display:none;position:fixed;inset:0;z-index:9990;background:rgba(2,6,23,0.84);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:14px;">
+  <div class="fc-box" id="freeChatBox">
+    <!-- 左栏：DeepSeek 风格新会话 + 历史对话列表 -->
+    <aside class="fc-sidebar" id="freeChatSidebar">
+      <div class="fc-side-top">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:0 2px;">
+          <span style="font-size:14.5px;font-weight:900;color:#e0f2fe;letter-spacing:0.2px;">⚡ EasyColab Chat</span>
+          <span id="freeChatSessCount" style="font-size:11px;color:#64748b;">0 会话</span>
+        </div>
+        <button type="button" class="fc-new-btn" onclick="createNewFreeChatSession(true)">＋ 开启新对话</button>
+        <input type="text" id="freeChatSearchInp" class="fc-search" placeholder="🔍 搜索历史对话..." oninput="renderFreeChatSidebar()">
+      </div>
+      <div class="fc-sess-list" id="freeChatSessionList"></div>
+      <div class="fc-side-foot">
+        <span>自动保存本地多会话</span>
+        <button type="button" onclick="clearAllFreeChatSessions()" style="border:none;background:transparent;color:#94a3b8;font-size:11px;cursor:pointer;padding:2px 4px;" title="清空全部历史会话">清空全部</button>
+      </div>
+    </aside>
+
+    <!-- 右栏：当前会话详情与悬浮输入框 -->
+    <section class="fc-main">
+      <div class="fc-header">
+        <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+          <button type="button" onclick="toggleFreeChatSidebar()" style="width:30px;height:28px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#cbd5e1;font-size:14px;cursor:pointer;flex-shrink:0;" title="折叠/展开左侧会话栏">☰</button>
+          <span id="freeChatActiveTitle" style="font-size:14px;font-weight:800;color:#f1f5f9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">新对话</span>
+          <span id="freeChatModelBadge" style="padding:2px 9px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#6ee7b7;font-size:11px;font-weight:700;white-space:nowrap;flex-shrink:0;">GLM-5.3-Flash</span>
+          <span id="freeChatTurnBadge" style="font-size:11px;color:#64748b;white-space:nowrap;flex-shrink:0;">0 轮</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <button type="button" onclick="closeFreeChatModal()" style="height:28px;padding:0 11px;border-radius:7px;border:1px solid #334155;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;">✕ 关闭</button>
+        </div>
+      </div>
+
+      <div class="fc-messages" id="freeChatMessages"></div>
+
+      <div class="fc-composer-wrap">
+        <div class="fc-composer-card" id="freeChatComposer">
+          <div id="freeChatImgStrip" style="display:none;flex-wrap:wrap;gap:6px;align-items:center;"></div>
+          <textarea id="freeChatInput" rows="2" placeholder="给当前大模型发消息...（Enter 发送 · Shift+Enter 换行 · 支持 ⌘V 粘贴或拖入图片）" style="width:100%;min-height:44px;max-height:190px;padding:2px 4px;border:none;background:transparent;color:#f8fafc;font-size:14px;line-height:1.55;resize:none;box-sizing:border-box;outline:none;overflow-y:auto;overscroll-behavior:contain;"></textarea>
+          <div class="fc-composer-bar">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <input type="file" id="freeChatImgInput" accept="image/*" multiple style="display:none;" onchange="handleFreeChatImgPick(this.files)">
+              <button type="button" id="freeChatThinkBtn" class="fc-pill" onclick="toggleFreeChatThinking()" title="开启后输出深度推理过程；关闭时响应极快">🧠 深度思考</button>
+              <button type="button" class="fc-pill" onclick="document.getElementById('freeChatImgInput').click()" title="上传图片，或直接 ⌘V 粘贴 / 拖入图片">🖼️ 附图</button>
+            </div>
+            <button type="button" id="freeChatSendBtn" onclick="onFreeChatSendOrStop()" class="fc-send-circle">↑ 发送</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Telegram 24×7 远程控制与 2GB 无损直发配置弹窗 -->
+<div id="tgBotModal" onclick="if(event.target===this)this.style.display='none'" style="display:none;position:fixed;inset:0;z-index:9995;background:rgba(2,6,23,0.82);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:20px;">
+  <div style="width:100%;max-width:660px;max-height:90vh;overflow-y:auto;background:#1e293b;border:1.5px solid rgba(56,189,248,0.62);border-radius:16px;padding:18px 22px;box-shadow:0 24px 60px rgba(0,0,0,0.85);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border);">
+      <span style="font-size:15.5px;font-weight:900;color:#e0f2fe;">🤖 Telegram 24×7 远程控制 &amp; 2GB 无损推送配置</span>
+      <button type="button" onclick="document.getElementById('tgBotModal').style.display='none'" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;">✕ 关闭</button>
+    </div>
+
+    <div id="tgStatusBanner" style="margin-bottom:12px;padding:9px 12px;border-radius:9px;background:#0f172a;border:1px solid #334155;font-size:12px;color:#94a3b8;line-height:1.5;">
+      ⚪ 状态检测中...
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <label style="display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:8px;background:rgba(14,165,233,0.14);border:1px solid rgba(56,189,248,0.45);cursor:pointer;font-size:12.5px;font-weight:800;color:#bae6fd;">
+        <input type="checkbox" id="tgEnabledChk" style="width:15px;height:15px;accent-color:#0ea5e9;">
+        <span>✅ 启用 Telegram 机器人（保存后 3 秒内热生效，无需重启容器）</span>
+      </label>
+
+      <!-- 第一行：1. Bot Token 与 2. 白名单 User ID 并排同列 -->
+      <div style="display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:10px;">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;height:22px;margin-bottom:4px;">
+            <span style="font-size:12px;font-weight:700;color:#cbd5e1;">1. Bot Token（@BotFather）</span>
+          </div>
+          <input type="password" id="tgBotTokenInp" placeholder="1234567890:AAHxxxxxxx..." style="width:100%;height:34px;box-sizing:border-box;padding:0 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-family:'SF Mono',Menlo,monospace;font-size:12px;">
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;height:22px;margin-bottom:4px;gap:6px;">
+            <span style="font-size:12px;font-weight:700;color:#cbd5e1;">2. 授权白名单 User ID</span>
+            <button type="button" onclick="armTgBotBind()" style="padding:2px 7px;border-radius:5px;border:1px solid #a855f7;background:rgba(168,85,247,0.2);color:#e9d5ff;font-size:10.5px;font-weight:800;cursor:pointer;white-space:nowrap;" title="不知道 ID 可留空，点此开启 120 秒窗口后去 TG 给机器人发 /start 自动绑定">🔗 120秒自动绑定</button>
+          </div>
+          <input type="text" id="tgAllowedIdsInp" placeholder="多个 ID 逗号分隔（仅白名单可遥控）" style="width:100%;height:34px;box-sizing:border-box;padding:0 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-family:'SF Mono',Menlo,monospace;font-size:12px;">
+        </div>
+      </div>
+
+      <!-- 第二行：3. 传输通道（二选一 + 辅助迁移工具） -->
+      <div style="padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid #334155;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;flex-wrap:wrap;">
+          <span style="font-size:12px;font-weight:700;color:#cbd5e1;">3. 传输通道（二选一）</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="tgPresetLocalBtn" onclick="setTgApiPreset('http://192.168.8.198:8081')" style="padding:3px 9px;border-radius:6px;border:1px solid #10b981;background:rgba(16,185,129,0.16);color:#6ee7b7;font-size:11px;font-weight:700;cursor:pointer;">🏠 本地 2GB（自建 8081 · 推荐）</button>
+            <button type="button" id="tgPresetOfficialBtn" onclick="setTgApiPreset('https://api.telegram.org')" style="padding:3px 9px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#94a3b8;font-size:11px;font-weight:700;cursor:pointer;">🌐 官方 API（限 50MB）</button>
+          </div>
+        </div>
+        <input type="text" id="tgApiBaseInp" oninput="syncTgApiPresetUI(this.value)" value="http://192.168.8.198:8081" placeholder="http://192.168.8.198:8081" style="width:100%;height:34px;box-sizing:border-box;padding:0 10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#6ee7b7;font-family:'SF Mono',Menlo,monospace;font-size:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap;">
+          <span style="font-size:11px;color:#94a3b8;">💡 若该 Token 刚连过官方 API、切回本地 2GB 收不到消息，点右侧注销官方会话一次即可：</span>
+          <button type="button" onclick="logoutTgOfficial()" style="padding:2px 8px;border-radius:5px;border:1px solid rgba(245,158,11,0.55);background:rgba(245,158,11,0.12);color:#fde68a;font-size:10.5px;font-weight:700;cursor:pointer;white-space:nowrap;" title="向 api.telegram.org 发送 logOut 释放官方云端会话锁，平时稳用本地 2GB 无需点击">🔓 从官方迁移 (logOut)</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(2, minmax(0,1fr));gap:8px;">
+        <label style="display:flex;align-items:center;gap:6px;padding:7px 10px;border-radius:8px;background:#0f172a;border:1px solid #334155;font-size:11.5px;color:#cbd5e1;cursor:pointer;">
+          <input type="checkbox" id="tgPushMediaChk" checked style="accent-color:#10b981;">
+          <span>📤 网页端生成的图/视频也自动推送到 TG</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;padding:7px 10px;border-radius:8px;background:#0f172a;border:1px solid #334155;font-size:11.5px;color:#cbd5e1;cursor:pointer;">
+          <input type="checkbox" id="tgPushAlertsChk" checked style="accent-color:#10b981;">
+          <span>🔔 抢卡成功 / 开机就绪 / 闲置关机主动提醒</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;padding:7px 10px;border-radius:8px;background:#0f172a;border:1px solid #334155;font-size:11.5px;color:#cbd5e1;cursor:pointer;grid-column:span 2;">
+          <input type="checkbox" id="tgLosslessDocChk" style="accent-color:#38bdf8;">
+          <span>🖼️ 4K 大图始终以无损原文件 (Document) 发送（不勾选则小于 9.5MB 发高清图预览、大于 9.5MB 自动发无损原文件）</span>
+        </label>
+      </div>
+
+      <div id="tgModalFeedback" style="font-size:12px;font-weight:700;color:#93c5fd;min-height:18px;"></div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px;border-top:1px solid var(--border);">
+        <button type="button" onclick="testTgBotSend()" class="btn-outline" style="height:34px;padding:0 14px;border-color:#10b981;color:#6ee7b7;font-weight:700;">🧪 发送测试消息</button>
+        <button type="button" onclick="saveTgBotConfig()" class="btn-primary" style="height:34px;padding:0 18px;font-weight:800;">💾 保存并立即生效</button>
+      </div>
     </div>
   </div>
 </div>
@@ -3287,7 +3914,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div style="display:flex;gap:6px;flex-wrap:nowrap;">
             <button class="btn-primary" style="padding:5px 11px;font-size:12px;white-space:nowrap;" onclick="sendTestChat(true)" id="btnExpand4">✨ 生成四项提示词并填入下方</button>
             <button class="btn-outline" style="padding:5px 10px;font-size:12px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()">📋 重新填入下方四框</button>
-            <button class="btn-outline" style="padding:5px 10px;font-size:12px;white-space:nowrap;" onclick="sendTestChat(false)" id="btnChat">💬 普通对话</button>
+            <button class="btn-outline" style="padding:5px 10px;font-size:12px;border-color:rgba(56,189,248,0.65);color:#bae6fd;background:rgba(14,165,233,0.14);white-space:nowrap;" onclick="openFreeChatModal()" id="btnChat" title="打开独立多轮连续对话窗口（支持流式输出、看图与无限追问）">💬 普通对话</button>
           </div>
         </div>
         <textarea id="chatPrompt" rows="5" placeholder="用中文写视频想法，或点「🖼️ 附图反推」/ 直接 ⌘V 粘贴参考图让 GLM-5.3-Flash (321B) / Qwen3.8 自动反推并扩写四项提示词..." style="flex:1.15 1 0;min-height:110px;width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:#f8fafc;font-size:13px;line-height:1.5;resize:vertical;"></textarea>
@@ -5871,20 +6498,31 @@ function getEffectiveClientModelName() {
   return raw || 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF';
 }
 
+function getGatewayOrigin30000() {
+  const h = (window.location && window.location.hostname) ? window.location.hostname : '127.0.0.1';
+  return `http://${h}:30000`;
+}
+
 function updateClientSnippets() {
   const pre = document.getElementById('claudeCodeSnippet');
+  const gw = getGatewayOrigin30000();
+  const fEl = document.getElementById('fixedUrl');
+  const aEl = document.getElementById('anthropicUrl');
+  if (fEl) fEl.innerText = `${gw}/v1`;
+  if (aEl) aEl.innerText = gw;
   if (!pre) return;
   const key = ((document.getElementById('apiKey') || {}).innerText || 'sk-colab-ed28e54eb298d0c1').trim();
   const mdl = getEffectiveClientModelName();
-  pre.innerText = `ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`;
+  pre.innerText = `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`;
 }
 
 function copyClientSnippet(kind) {
+  const gw = getGatewayOrigin30000();
   const key = ((document.getElementById('apiKey') || {}).innerText || 'sk-colab-ed28e54eb298d0c1').trim();
   const mdl = getEffectiveClientModelName();
   const txt = kind === 'claude'
-    ? `ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`
-    : `export OPENAI_BASE_URL="http://127.0.0.1:30000/v1"\nexport OPENAI_API_KEY="${key}"\nexport OPENAI_MODEL="${mdl}"`;
+    ? `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`
+    : `export OPENAI_BASE_URL="${gw}/v1"\nexport OPENAI_API_KEY="${key}"\nexport OPENAI_MODEL="${mdl}"`;
   navigator.clipboard.writeText(txt);
   alert((kind === 'claude' ? '已复制 Claude Code 启动命令：\n' : '已复制 OpenAI / Codex 环境变量：\n') + txt);
 }
@@ -6152,6 +6790,160 @@ function openApiConfigModal() {
   updateClientSnippets();
   const m = document.getElementById('apiConfigModal');
   if (m) m.style.display = 'flex';
+}
+
+async function refreshTgStatusUI() {
+  try {
+    const r = await fetch('/api/tg_config');
+    const d = await r.json();
+    const dot = document.getElementById('headerTgDot');
+    const st = d.status || {};
+    const cfg = d.config || {};
+    if (dot) {
+      dot.style.background = st.online ? '#10b981' : (cfg.enabled ? '#f59e0b' : '#64748b');
+    }
+    const ban = document.getElementById('tgStatusBanner');
+    if (ban) {
+      if (st.online) {
+        ban.style.borderColor = 'rgba(16,185,129,0.55)';
+        ban.style.color = '#6ee7b7';
+        ban.innerText = `🟢 运行中：@${st.bot_username || 'bot'}  |  API: ${st.api_base || cfg.api_base}  |  白名单: ${(cfg.allowed_user_ids || []).join(', ') || '未绑定（请点一键自动绑定）'}`;
+      } else if (cfg.enabled) {
+        ban.style.borderColor = 'rgba(245,158,11,0.55)';
+        ban.style.color = '#fde68a';
+        ban.innerText = `🟡 已启用但尚未连通：${st.last_error || '正在连接 Telegram Bot API...'}`;
+      } else {
+        ban.style.borderColor = '#334155';
+        ban.style.color = '#94a3b8';
+        ban.innerText = '⚪ 尚未启用。填写 @BotFather Token 并勾选启用后，3 秒内自动上线（支持本地 192.168.8.198:8081 单文件 2GB 直发）。';
+      }
+    }
+    return d;
+  } catch (e) {
+    return null;
+  }
+}
+
+function syncTgApiPresetUI(val) {
+  const v = (val || ((document.getElementById('tgApiBaseInp') || {}).value) || '').trim().toLowerCase();
+  const isOfficial = v.includes('api.telegram.org');
+  const bLoc = document.getElementById('tgPresetLocalBtn');
+  const bOff = document.getElementById('tgPresetOfficialBtn');
+  const setStyle = (el, on) => {
+    if (!el) return;
+    el.style.borderColor = on ? '#10b981' : '#475569';
+    el.style.background = on ? 'rgba(16,185,129,0.16)' : '#0f172a';
+    el.style.color = on ? '#6ee7b7' : '#94a3b8';
+  };
+  setStyle(bLoc, !isOfficial);
+  setStyle(bOff, isOfficial);
+}
+
+function setTgApiPreset(url) {
+  const inp = document.getElementById('tgApiBaseInp');
+  if (inp) inp.value = url;
+  syncTgApiPresetUI(url);
+  const fb = document.getElementById('tgModalFeedback');
+  if (fb) { fb.style.color = '#93c5fd'; fb.innerText = '已切换地址为 ' + url + '（点测试或保存生效）'; }
+}
+
+async function openTgBotModal() {
+  const m = document.getElementById('tgBotModal');
+  if (m) m.style.display = 'flex';
+  const fb = document.getElementById('tgModalFeedback');
+  if (fb) fb.innerText = '';
+  const d = await refreshTgStatusUI();
+  if (d && d.config) {
+    const c = d.config;
+    const setV = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ''; };
+    const setC = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+    setC('tgEnabledChk', c.enabled);
+    setV('tgBotTokenInp', c.bot_token || '');
+    setV('tgApiBaseInp', c.api_base || 'http://192.168.8.198:8081');
+    syncTgApiPresetUI(c.api_base || 'http://192.168.8.198:8081');
+    setV('tgAllowedIdsInp', (c.allowed_user_ids || []).join(', '));
+    setC('tgPushMediaChk', c.push_finished_media !== false);
+    setC('tgPushAlertsChk', c.push_deploy_alerts !== false);
+    setC('tgLosslessDocChk', Boolean(c.send_lossless_doc));
+  }
+}
+
+async function saveTgBotConfig() {
+  const fb = document.getElementById('tgModalFeedback');
+  const rawIds = ((document.getElementById('tgAllowedIdsInp') || {}).value || '').split(/[\s,，]+/).filter(Boolean).map(x => parseInt(x, 10)).filter(n => !isNaN(n));
+  const payload = {
+    enabled: Boolean((document.getElementById('tgEnabledChk') || {}).checked),
+    bot_token: ((document.getElementById('tgBotTokenInp') || {}).value || '').trim(),
+    api_base: ((document.getElementById('tgApiBaseInp') || {}).value || 'http://192.168.8.198:8081').trim(),
+    allowed_user_ids: rawIds,
+    push_finished_media: Boolean((document.getElementById('tgPushMediaChk') || {}).checked),
+    push_deploy_alerts: Boolean((document.getElementById('tgPushAlertsChk') || {}).checked),
+    send_lossless_doc: Boolean((document.getElementById('tgLosslessDocChk') || {}).checked),
+  };
+  if (fb) { fb.style.color = '#93c5fd'; fb.innerText = '⏳ 正在保存配置并热加载机器人...'; }
+  try {
+    const r = await fetch('/api/tg_config', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+    const d = await r.json();
+    if (fb) {
+      fb.style.color = d.ok ? '#6ee7b7' : '#fca5a5';
+      fb.innerText = d.message || (d.ok ? '✅ 已保存！' : '❌ 保存失败');
+    }
+    setTimeout(refreshTgStatusUI, 2500);
+  } catch (e) {
+    if (fb) { fb.style.color = '#fca5a5'; fb.innerText = '❌ 请求异常: ' + e; }
+  }
+}
+
+async function armTgBotBind() {
+  await saveTgBotConfig();
+  const fb = document.getElementById('tgModalFeedback');
+  try {
+    const r = await fetch('/api/tg_arm_bind', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+    const d = await r.json();
+    if (fb) {
+      fb.style.color = d.ok ? '#e9d5ff' : '#fca5a5';
+      fb.innerText = d.message || '🔗 已开启 120 秒自动绑定，请现在在 Telegram 里给您的机器人发 /start ！';
+    }
+  } catch (e) {}
+}
+
+async function testTgBotSend() {
+  const fb = document.getElementById('tgModalFeedback');
+  const rawIds = ((document.getElementById('tgAllowedIdsInp') || {}).value || '').split(/[\s,，]+/).filter(Boolean).map(x => parseInt(x, 10)).filter(n => !isNaN(n));
+  const curBase = ((document.getElementById('tgApiBaseInp') || {}).value || '').trim();
+  const curTok = ((document.getElementById('tgBotTokenInp') || {}).value || '').trim();
+  if (fb) { fb.style.color = '#93c5fd'; fb.innerText = '⏳ 正在通过 ' + (curBase || '当前配置') + ' 发送测试消息...'; }
+  try {
+    const r = await fetch('/api/tg_test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ bot_token: curTok, api_base: curBase, allowed_user_ids: rawIds }),
+    });
+    const d = await r.json();
+    if (fb) {
+      fb.style.color = d.ok ? '#6ee7b7' : '#fca5a5';
+      fb.innerText = d.message || (d.ok ? '✅ 测试消息已发到您的 Telegram！' : ('❌ ' + (d.error || '发送失败')));
+    }
+  } catch (e) {
+    if (fb) { fb.style.color = '#fca5a5'; fb.innerText = '❌ 请求异常: ' + e; }
+  }
+}
+
+async function logoutTgOfficial() {
+  const tok = ((document.getElementById('tgBotTokenInp') || {}).value || '').trim();
+  const fb = document.getElementById('tgModalFeedback');
+  if (!tok) { alert('请先填入 Bot Token'); return; }
+  if (fb) { fb.style.color = '#fde68a'; fb.innerText = '⏳ 正在向官方 api.telegram.org 发起 logOut 迁移...'; }
+  try {
+    const r = await fetch('/api/tg_logout_official', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({bot_token: tok}) });
+    const d = await r.json();
+    if (fb) {
+      fb.style.color = d.ok ? '#6ee7b7' : '#fca5a5';
+      fb.innerText = d.message || (d.ok ? '✅ 已从官方注销，现在可以保存并直连本地 192.168.8.198:8081！' : ('❌ ' + (d.error || '失败')));
+    }
+  } catch (e) {
+    if (fb) { fb.style.color = '#fca5a5'; fb.innerText = '❌ 请求异常: ' + e; }
+  }
 }
 
 let isPowerBtnUnlocked = false;
@@ -6674,7 +7466,12 @@ async function pollLogs() {
       let latestUpscaleErr = null;
       for (let i = d.logs.length - 1; i >= 0; i--) {
         const line = d.logs[i];
-        if (line.includes('DEPLOYMENT SUCCESSFUL') || line.includes('开始执行 [一键部署与加载模型]')) {
+        if (
+          line.includes('DEPLOYMENT SUCCESSFUL') ||
+          line.includes('开始执行 [一键部署与加载模型]') ||
+          line.includes('[maya]') ||
+          line.includes('llama-server')
+        ) {
           break;
         }
         const mvSrErr = line.match(/\[视频超分失败\]\s+(.+)$/);
@@ -6979,12 +7776,16 @@ async function pollLogs() {
         pBar.className = stage === '显存装载' ? 'progress-fill green' : 'progress-fill';
         pBar.style.width = `${Math.min(100, pct)}%`;
         if (stage === '显存装载') {
-          const vm = gbStr.match(/([\d.]+)\/([\d.]+)/);
+          const vramFromSpd = spdStr.match(/VRAM\s+([\d.]+)\/([\d.]+)G/i);
+          const vm = vramFromSpd || gbStr.match(/([\d.]+)\/([\d.]+)/);
           if (vm) {
             const usedV = parseFloat(vm[1]);
-            const vPct = Math.min(100, Math.round((usedV / 96.0) * 100));
-            document.getElementById('gpuVal').innerText = `${usedV.toFixed(1)} / 96.0 GB (${vPct}%)`;
-            document.getElementById('gpuSub').innerText = `正在将模型权重与 KV 缓存装入 GPU 显存 (${pct}%)...`;
+            const totV = Math.max(1.0, parseFloat(vm[2]) || 96.0);
+            const vPct = Math.min(100, Math.round((usedV / totV) * 100));
+            document.getElementById('gpuVal').innerText = `${usedV.toFixed(1)} / ${totV.toFixed(1)} GB (${vPct}%)`;
+            document.getElementById('gpuSub').innerText = vramFromSpd
+              ? `正在装填权重至显存+内存 (${gbStr} · ${pct}%)...`
+              : `正在将模型权重与 KV 缓存装入 GPU 显存 (${pct}%)...`;
             document.getElementById('gpuBar').style.width = `${vPct}%`;
           }
         }
@@ -7444,6 +8245,701 @@ async function sendTestChat(structured4 = true) {
     if (btn) btn.disabled = false;
     if (btn4) btn4.disabled = false;
   }
+}
+
+// ==================== DeepSeek 风格双栏多会话连续对话弹窗 (多会话管理 + SSE 流式 + 深度思考 + 附图) ====================
+const FREE_CHAT_LEGACY_KEY = 'easycolab_free_chat_v1';
+const FREE_CHAT_SESSIONS_KEY = 'easycolab_free_chat_sessions_v2';
+const FREE_CHAT_PREFS_KEY = 'easycolab_free_chat_prefs_v1';
+let freeChatSessions = [];
+let freeChatActiveId = '';
+let freeChatEnableThinking = false;
+let freeChatPendingImgs = [];
+let freeChatAbortCtrl = null;
+let freeChatStreaming = false;
+let freeChatUserScrolledUp = false;
+
+function _genFreeChatId() {
+  return 'fc_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+}
+
+function getActiveFreeChatSession() {
+  let s = freeChatSessions.find(x => x.id === freeChatActiveId);
+  if (!s && freeChatSessions.length) {
+    s = freeChatSessions[0];
+    freeChatActiveId = s.id;
+  }
+  if (!s) {
+    s = { id: _genFreeChatId(), title: '新对话', createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+    freeChatSessions.unshift(s);
+    freeChatActiveId = s.id;
+  }
+  return s;
+}
+
+function loadFreeChatState() {
+  freeChatSessions = [];
+  freeChatActiveId = '';
+  try {
+    const rawV2 = localStorage.getItem(FREE_CHAT_SESSIONS_KEY);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2);
+      if (parsed && Array.isArray(parsed.sessions)) {
+        freeChatSessions = parsed.sessions.slice(0, 60).map(s => ({
+          id: String(s.id || _genFreeChatId()),
+          title: String(s.title || '新对话'),
+          createdAt: Number(s.createdAt || Date.now()),
+          updatedAt: Number(s.updatedAt || s.createdAt || Date.now()),
+          messages: Array.isArray(s.messages) ? s.messages.slice(-60) : [],
+        }));
+        freeChatActiveId = String(parsed.activeId || (freeChatSessions[0] && freeChatSessions[0].id) || '');
+      }
+    }
+  } catch (e) {}
+  // 自动迁移旧版单会话记录
+  if (!freeChatSessions.length) {
+    try {
+      const rawV1 = localStorage.getItem(FREE_CHAT_LEGACY_KEY);
+      if (rawV1) {
+        const arr = JSON.parse(rawV1);
+        if (Array.isArray(arr) && arr.length) {
+          const firstUser = arr.find(m => m && m.role === 'user' && m.content);
+          const t = firstUser ? String(firstUser.content).replace(/\s+/g, ' ').trim().slice(0, 22) : '历史对话';
+          const sid = _genFreeChatId();
+          freeChatSessions = [{ id: sid, title: t || '历史对话', createdAt: Date.now(), updatedAt: Date.now(), messages: arr.slice(-40) }];
+          freeChatActiveId = sid;
+        }
+      }
+    } catch (e) {}
+  }
+  if (!freeChatSessions.length) {
+    const sid = _genFreeChatId();
+    freeChatSessions = [{ id: sid, title: '新对话', createdAt: Date.now(), updatedAt: Date.now(), messages: [] }];
+    freeChatActiveId = sid;
+  }
+  try {
+    const p = JSON.parse(localStorage.getItem(FREE_CHAT_PREFS_KEY) || '{}');
+    freeChatEnableThinking = Boolean(p.enable_thinking);
+  } catch (e) {}
+  syncFreeChatThinkBtnUI();
+}
+
+function saveFreeChatState() {
+  try {
+    const slimSessions = freeChatSessions.slice(0, 60).map(s => ({
+      id: s.id,
+      title: s.title || '新对话',
+      createdAt: s.createdAt || Date.now(),
+      updatedAt: s.updatedAt || Date.now(),
+      messages: (s.messages || []).slice(-60).map(m => ({
+        role: m.role,
+        content: m.content || '',
+        reasoning: m.reasoning || '',
+        meta: m.meta || '',
+        hasImgCount: (m.images && m.images.length) ? m.images.length : (m.hasImgCount || 0),
+      })),
+    }));
+    localStorage.setItem(FREE_CHAT_SESSIONS_KEY, JSON.stringify({
+      activeId: freeChatActiveId,
+      sessions: slimSessions,
+    }));
+  } catch (e) {}
+}
+
+function syncFreeChatThinkBtnUI() {
+  const btn = document.getElementById('freeChatThinkBtn');
+  if (!btn) return;
+  btn.classList.toggle('on', freeChatEnableThinking);
+  btn.innerText = freeChatEnableThinking ? '🧠 深度思考 · 开' : '🧠 深度思考';
+}
+
+function toggleFreeChatThinking() {
+  freeChatEnableThinking = !freeChatEnableThinking;
+  syncFreeChatThinkBtnUI();
+  try {
+    localStorage.setItem(FREE_CHAT_PREFS_KEY, JSON.stringify({ enable_thinking: freeChatEnableThinking }));
+  } catch (e) {}
+}
+
+function toggleFreeChatSidebar() {
+  const sb = document.getElementById('freeChatSidebar');
+  if (sb) sb.classList.toggle('collapsed');
+}
+
+function getActiveChatBrainName() {
+  const txt = ((document.getElementById('modelId') || {}).innerText || '').trim();
+  if (/glm-5\.3/i.test(txt)) return 'GLM-5.3-Flash (321B·无审查)';
+  if (txt && txt !== '--' && txt !== '未加载') return txt;
+  return '云端无审查大脑';
+}
+
+function createNewFreeChatSession(focusInput = true) {
+  if (freeChatStreaming) stopFreeChatStream();
+  // 如果顶部已经有一个空的新对话，直接复用它避免堆满空白会话
+  const cur = getActiveFreeChatSession();
+  if (cur && (!cur.messages || cur.messages.length === 0)) {
+    renderFreeChatAll(true);
+    if (focusInput) {
+      const inp = document.getElementById('freeChatInput');
+      if (inp) inp.focus();
+    }
+    return;
+  }
+  const existingEmpty = freeChatSessions.find(s => !s.messages || s.messages.length === 0);
+  if (existingEmpty) {
+    freeChatActiveId = existingEmpty.id;
+    existingEmpty.updatedAt = Date.now();
+  } else {
+    const ns = { id: _genFreeChatId(), title: '新对话', createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+    freeChatSessions.unshift(ns);
+    freeChatActiveId = ns.id;
+  }
+  freeChatPendingImgs = [];
+  renderFreeChatImgStrip();
+  saveFreeChatState();
+  renderFreeChatAll(true);
+  if (focusInput) {
+    const inp = document.getElementById('freeChatInput');
+    if (inp) inp.focus();
+  }
+}
+
+function switchFreeChatSession(sid) {
+  if (!sid || sid === freeChatActiveId) return;
+  if (freeChatStreaming) stopFreeChatStream();
+  if (!freeChatSessions.some(s => s.id === sid)) return;
+  freeChatActiveId = sid;
+  freeChatUserScrolledUp = false;
+  saveFreeChatState();
+  renderFreeChatAll(true);
+  const inp = document.getElementById('freeChatInput');
+  if (inp) inp.focus();
+}
+
+function renameFreeChatSession(sid, ev) {
+  if (ev) ev.stopPropagation();
+  const s = freeChatSessions.find(x => x.id === sid);
+  if (!s) return;
+  const nv = prompt('重命名会话标题：', s.title || '新对话');
+  if (nv === null) return;
+  const clean = nv.trim();
+  if (clean) {
+    s.title = clean.slice(0, 40);
+    saveFreeChatState();
+    renderFreeChatAll(false);
+  }
+}
+
+function deleteFreeChatSession(sid, ev) {
+  if (ev) ev.stopPropagation();
+  if (freeChatStreaming && sid === freeChatActiveId) stopFreeChatStream();
+  freeChatSessions = freeChatSessions.filter(x => x.id !== sid);
+  if (!freeChatSessions.length) {
+    const ns = { id: _genFreeChatId(), title: '新对话', createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+    freeChatSessions.push(ns);
+    freeChatActiveId = ns.id;
+  } else if (sid === freeChatActiveId) {
+    freeChatActiveId = freeChatSessions[0].id;
+  }
+  saveFreeChatState();
+  renderFreeChatAll(true);
+}
+
+function clearAllFreeChatSessions() {
+  if (!confirm('确定要清空所有历史会话吗？此操作无法撤销。')) return;
+  if (freeChatStreaming) stopFreeChatStream();
+  const ns = { id: _genFreeChatId(), title: '新对话', createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+  freeChatSessions = [ns];
+  freeChatActiveId = ns.id;
+  saveFreeChatState();
+  renderFreeChatAll(true);
+}
+
+function _freeChatDateBucket(ts) {
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startYest = startToday - 86400000;
+  const start7d = startToday - 7 * 86400000;
+  if (ts >= startToday) return '今天';
+  if (ts >= startYest) return '昨天';
+  if (ts >= start7d) return '近 7 天';
+  return '更早';
+}
+
+function _freeChatRelTime(ts) {
+  const diff = Math.max(0, Math.floor((Date.now() - (ts || Date.now())) / 1000));
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  return `${Math.floor(diff / 86400)}d`;
+}
+
+function renderFreeChatSidebar() {
+  const listEl = document.getElementById('freeChatSessionList');
+  const cntEl = document.getElementById('freeChatSessCount');
+  const q = ((document.getElementById('freeChatSearchInp') || {}).value || '').trim().toLowerCase();
+  const sorted = [...freeChatSessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (cntEl) cntEl.innerText = `${sorted.length} 会话`;
+  if (!listEl) return;
+
+  const filtered = q ? sorted.filter(s => {
+    if ((s.title || '').toLowerCase().includes(q)) return true;
+    return (s.messages || []).some(m => (m.content || '').toLowerCase().includes(q));
+  }) : sorted;
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div style="padding:18px 10px;text-align:center;color:#64748b;font-size:12px;">没有匹配的会话</div>`;
+    return;
+  }
+
+  let html = '';
+  let lastBucket = '';
+  for (const s of filtered) {
+    const tStamp = s.updatedAt || s.createdAt || Date.now();
+    const b = _freeChatDateBucket(tStamp);
+    if (b !== lastBucket) {
+      lastBucket = b;
+      html += `<div class="fc-group-lbl">${b}</div>`;
+    }
+    const isAct = s.id === freeChatActiveId;
+    const msgCnt = (s.messages || []).filter(m => m.role === 'user').length;
+    const titleSafe = escapeHtml(s.title || '新对话');
+    const ageTxt = _freeChatRelTime(tStamp);
+    html += `
+      <div class="fc-sess-item${isAct ? ' active' : ''}" onclick="switchFreeChatSession('${s.id}')" ondblclick="renameFreeChatSession('${s.id}', event)" title="${titleSafe}${msgCnt ? ` (${msgCnt} 轮)` : ''}">
+        <span style="opacity:0.78;font-size:12px;flex-shrink:0;">💬</span>
+        <span class="fc-sess-title">${titleSafe}</span>
+        <span class="fc-sess-age">${ageTxt}</span>
+        <span class="fc-sess-acts">
+          <button type="button" class="fc-sess-act" onclick="renameFreeChatSession('${s.id}', event)" title="重命名">✏️</button>
+          <button type="button" class="fc-sess-act del" onclick="deleteFreeChatSession('${s.id}', event)" title="删除会话">🗑</button>
+        </span>
+      </div>`;
+  }
+  listEl.innerHTML = html;
+}
+
+function renderFreeChatAll(forceScroll = false) {
+  renderFreeChatSidebar();
+  renderFreeChatMessages(forceScroll);
+}
+
+function openFreeChatModal() {
+  const modal = document.getElementById('freeChatModal');
+  if (!modal) return;
+  if (!modal._inited) {
+    modal._inited = true;
+    loadFreeChatState();
+    bindFreeChatEvents();
+  }
+  const badge = document.getElementById('freeChatModelBadge');
+  if (badge) badge.innerText = getActiveChatBrainName();
+  // 如果外面的小框里刚写了文字或贴了图，自动带进弹窗输入框，免得重打一遍
+  const inp = document.getElementById('freeChatInput');
+  const outerP = ((document.getElementById('chatPrompt') || {}).value || '').trim();
+  if (inp && !inp.value.trim() && outerP) {
+    inp.value = outerP;
+    autoResizeFreeChatInput();
+  }
+  if (typeof chatRefImageDataUrl === 'string' && chatRefImageDataUrl && !freeChatPendingImgs.length) {
+    freeChatPendingImgs.push({ dataUrl: chatRefImageDataUrl, name: '已带入参考图' });
+    renderFreeChatImgStrip();
+  }
+  modal.style.display = 'flex';
+  renderFreeChatAll(true);
+  setTimeout(() => { if (inp) inp.focus(); }, 40);
+}
+
+function closeFreeChatModal() {
+  const modal = document.getElementById('freeChatModal');
+  if (modal) modal.style.display = 'none';
+}
+
+function autoResizeFreeChatInput() {
+  const inp = document.getElementById('freeChatInput');
+  if (!inp) return;
+  inp.style.height = 'auto';
+  inp.style.height = Math.min(190, Math.max(44, inp.scrollHeight)) + 'px';
+}
+
+function handleFreeChatImgPick(files) {
+  if (!files || !files.length) return;
+  for (const f of Array.from(files)) {
+    if (!f || !f.type || !f.type.startsWith('image/')) continue;
+    if (freeChatPendingImgs.length >= 4) break;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        freeChatPendingImgs.push({ dataUrl: reader.result, name: f.name || '粘贴图片' });
+        renderFreeChatImgStrip();
+      }
+    };
+    reader.readAsDataURL(f);
+  }
+  const fi = document.getElementById('freeChatImgInput');
+  if (fi) fi.value = '';
+}
+
+function removeFreeChatPendingImg(idx) {
+  freeChatPendingImgs.splice(idx, 1);
+  renderFreeChatImgStrip();
+}
+
+function renderFreeChatImgStrip() {
+  const strip = document.getElementById('freeChatImgStrip');
+  if (!strip) return;
+  if (!freeChatPendingImgs.length) {
+    strip.style.display = 'none';
+    strip.innerHTML = '';
+    return;
+  }
+  strip.style.display = 'flex';
+  strip.innerHTML = freeChatPendingImgs.map((im, i) => `
+    <span style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:999px;background:rgba(168,85,247,0.18);border:1px solid rgba(168,85,247,0.5);font-size:11.5px;color:#e9d5ff;">
+      <img src="${im.dataUrl}" style="width:22px;height:22px;border-radius:4px;object-fit:cover;">
+      <span style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(im.name || '图片')}</span>
+      <span onclick="removeFreeChatPendingImg(${i})" style="cursor:pointer;color:#fca5a5;font-weight:800;" title="移除">✕</span>
+    </span>`).join('');
+}
+
+function formatFreeChatMd(rawText) {
+  const s = String(rawText || '');
+  if (!s) return '';
+  const codeBlocks = [];
+  let work = s.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push({ lang: (lang || 'text').trim(), code: code.replace(/\n$/, '') });
+    return `@@FC_CODE_${idx}@@`;
+  });
+  let html = escapeHtml(work);
+  html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/^###\s+(.+)$/gm, '<h3>$1</h3>');
+  html = html.replace(/^##\s+(.+)$/gm, '<h2>$1</h2>');
+  html = html.replace(/^#\s+(.+)$/gm, '<h1>$1</h1>');
+  html = html.split(/\n{2,}/).map(block => {
+    const b = block.trim();
+    if (!b) return '';
+    if (/^<h[1-3]>/.test(b) || /^@@FC_CODE_\d+@@$/.test(b)) return b;
+    return '<p>' + b.replace(/\n/g, '<br>') + '</p>';
+  }).join('');
+  html = html.replace(/@@FC_CODE_(\d+)@@/g, (_, idxStr) => {
+    const cb = codeBlocks[parseInt(idxStr, 10)];
+    if (!cb) return '';
+    const enc = encodeURIComponent(cb.code);
+    return `<div class="fc-code-wrap"><div class="fc-code-bar"><span>${escapeHtml(cb.lang)}</span><button type="button" class="fc-act-btn" onclick="copyEncodedText('${enc}', this)">📋 复制代码</button></div><pre><code>${escapeHtml(cb.code)}</code></pre></div>`;
+  });
+  return html;
+}
+
+function copyEncodedText(enc, btnEl) {
+  const txt = decodeURIComponent(enc || '');
+  navigator.clipboard.writeText(txt).then(() => {
+    if (btnEl) {
+      const old = btnEl.innerText;
+      btnEl.innerText = '✅ 已复制';
+      setTimeout(() => { btnEl.innerText = old; }, 1400);
+    }
+  }).catch(() => {});
+}
+
+function copyFreeChatReply(idx, btnEl) {
+  const sess = getActiveFreeChatSession();
+  const m = (sess.messages || [])[idx];
+  if (!m) return;
+  navigator.clipboard.writeText(m.content || '').then(() => {
+    if (btnEl) {
+      const old = btnEl.innerText;
+      btnEl.innerText = '✅ 已复制';
+      setTimeout(() => { btnEl.innerText = old; }, 1400);
+    }
+  }).catch(() => {});
+}
+
+function fillFreeChatToVideoBox(idx, btnEl) {
+  const sess = getActiveFreeChatSession();
+  const m = (sess.messages || [])[idx];
+  if (!m || !m.content) return;
+  const vp = document.getElementById('videoPrompt');
+  if (vp) {
+    vp.value = m.content.trim();
+    vp.dispatchEvent(new Event('input', { bubbles: true }));
+    if (btnEl) {
+      const old = btnEl.innerText;
+      btnEl.innerText = '✅ 已填入画面框';
+      setTimeout(() => { btnEl.innerText = old; }, 1600);
+    }
+  }
+}
+
+function useFreeChatStarter(txt) {
+  const inp = document.getElementById('freeChatInput');
+  if (inp) {
+    inp.value = txt;
+    autoResizeFreeChatInput();
+    inp.focus();
+  }
+}
+
+function renderFreeChatMessages(forceScroll = false) {
+  const sess = getActiveFreeChatSession();
+  const msgs = sess.messages || [];
+  const box = document.getElementById('freeChatMessages');
+  const titleEl = document.getElementById('freeChatActiveTitle');
+  const turnBadge = document.getElementById('freeChatTurnBadge');
+  if (titleEl) titleEl.innerText = sess.title || '新对话';
+  if (turnBadge) {
+    const turns = msgs.filter(m => m.role === 'user').length;
+    turnBadge.innerText = `${turns} 轮`;
+  }
+  if (!box) return;
+  if (!msgs.length) {
+    box.innerHTML = `
+      <div class="fc-thread">
+        <div class="fc-empty">
+          <div style="font-size:34px;margin-bottom:10px;">✨</div>
+          <div style="font-size:20px;font-weight:900;color:#f1f5f9;margin-bottom:8px;">今天想聊点什么？</div>
+          <div style="font-size:13px;line-height:1.65;margin-bottom:20px;">左侧可随时「＋ 开启新对话」或切换历史会话；右侧支持多轮记忆、实时流式输出与 ⌘V 看图对话。</div>
+          <div style="display:grid;gap:8px;">
+            <button type="button" class="fc-chip" onclick="useFreeChatStarter('请帮我把下面这段画面描述改写成中英双语高清电影级摄影提示词：\\n')">✍️ 帮我改写一条中英双语高清提示词</button>
+            <button type="button" class="fc-chip" onclick="useFreeChatStarter('请详细反推这张图的人物外貌、服装材质、光影构图与镜头参数，给出可直接生图的完整提示词。')">🖼️ 粘贴参考图（⌘V）反推完整提示词</button>
+            <button type="button" class="fc-chip" onclick="useFreeChatStarter('帮我设计 3 组连贯的 5 秒电影感分镜脚本，每组包含画面、运镜和环境音效。')">🎬 设计 3 组连贯电影分镜脚本</button>
+          </div>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const brainShort = getActiveChatBrainName().split(' ')[0] || 'AI';
+  const htmlParts = msgs.map((m, idx) => {
+    if (m.role === 'user') {
+      const imgsHtml = (m.images && m.images.length)
+        ? `<div class="fc-imgs">${m.images.map(u => `<img src="${u}" onclick="window.open(this.src,'_blank')" title="点击查看大图">`).join('')}</div>`
+        : (m.hasImgCount ? `<div style="font-size:11px;color:#bfdbfe;margin-bottom:4px;">🖼️ [已附 ${m.hasImgCount} 张参考图]</div>` : '');
+      return `<div class="fc-row user"><div class="fc-bubble">${imgsHtml}${escapeHtml(m.content || '')}</div></div>`;
+    }
+    const isLastStreaming = freeChatStreaming && idx === msgs.length - 1;
+    const thinkHtml = m.reasoning
+      ? `<details class="fc-think"${isLastStreaming && !m.content ? ' open' : ''}><summary>🧠 已深度思考${isLastStreaming && !m.content ? '（思考中...）' : `（${m.reasoning.length} 字）`}</summary><div class="fc-think-body">${escapeHtml(m.reasoning)}</div></details>`
+      : '';
+    const bodyHtml = m.content
+      ? `<div class="fc-md">${formatFreeChatMd(m.content)}</div>`
+      : (isLastStreaming ? `<div style="color:#94a3b8;font-size:13px;">⏳ 正在生成回复...</div>` : `<div style="color:#fca5a5;">${escapeHtml(m.error || '(空回复)')}</div>`);
+    const actionsHtml = !isLastStreaming ? `
+      <div class="fc-meta">
+        ${m.meta ? `<span style="font-family:'SF Mono',monospace;color:#6ee7b7;">${escapeHtml(m.meta)}</span>` : ''}
+        <button type="button" class="fc-act-btn" onclick="copyFreeChatReply(${idx}, this)">📋 复制</button>
+        <button type="button" class="fc-act-btn" onclick="fillFreeChatToVideoBox(${idx}, this)">🎨 填入画面框</button>
+        <button type="button" class="fc-act-btn" onclick="retryFreeChatTurn(${idx})">🔄 重新生成</button>
+      </div>` : `<div class="fc-meta"><span style="color:#38bdf8;">⚡ 流式输出中...</span></div>`;
+    return `<div class="fc-row assistant"><div class="fc-bubble"><div class="fc-asst-head"><span>🤖</span><span>${escapeHtml(brainShort)}</span></div>${thinkHtml}${bodyHtml}</div>${actionsHtml}</div>`;
+  });
+  box.innerHTML = `<div class="fc-thread">${htmlParts.join('')}</div>`;
+  if (forceScroll || !freeChatUserScrolledUp) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function setFreeChatSendBtnState(streaming) {
+  freeChatStreaming = streaming;
+  const btn = document.getElementById('freeChatSendBtn');
+  if (!btn) return;
+  btn.classList.toggle('stop', streaming);
+  btn.innerText = streaming ? '⏹ 停止' : '↑ 发送';
+}
+
+function stopFreeChatStream() {
+  if (freeChatAbortCtrl) {
+    try { freeChatAbortCtrl.abort(); } catch (e) {}
+    freeChatAbortCtrl = null;
+  }
+  setFreeChatSendBtnState(false);
+  saveFreeChatState();
+  renderFreeChatMessages(false);
+}
+
+function onFreeChatSendOrStop() {
+  if (freeChatStreaming) {
+    stopFreeChatStream();
+  } else {
+    sendFreeChatMsg();
+  }
+}
+
+async function retryFreeChatTurn(assistantIdx) {
+  if (freeChatStreaming) stopFreeChatStream();
+  const sess = getActiveFreeChatSession();
+  if (assistantIdx <= 0 || assistantIdx >= sess.messages.length) return;
+  sess.messages = sess.messages.slice(0, assistantIdx);
+  await streamFreeChatAssistant(sess);
+}
+
+async function sendFreeChatMsg() {
+  if (freeChatStreaming) return;
+  const inp = document.getElementById('freeChatInput');
+  const txt = (inp ? inp.value : '').trim();
+  const imgs = freeChatPendingImgs.map(x => x.dataUrl);
+  if (!txt && !imgs.length) return;
+
+  const sess = getActiveFreeChatSession();
+  const userText = txt || '请详细描述这张图的内容。';
+  if (!sess.messages.length || sess.title === '新对话') {
+    const cleanTitle = userText.replace(/\s+/g, ' ').trim();
+    sess.title = cleanTitle.length > 20 ? (cleanTitle.slice(0, 20) + '…') : (cleanTitle || '新对话');
+  }
+  sess.messages.push({
+    role: 'user',
+    content: userText,
+    images: imgs,
+    hasImgCount: imgs.length,
+  });
+  sess.updatedAt = Date.now();
+  if (inp) {
+    inp.value = '';
+    autoResizeFreeChatInput();
+  }
+  freeChatPendingImgs = [];
+  renderFreeChatImgStrip();
+  freeChatUserScrolledUp = false;
+  saveFreeChatState();
+  renderFreeChatSidebar();
+  await streamFreeChatAssistant(sess);
+}
+
+async function streamFreeChatAssistant(sess) {
+  const apiMessages = (sess.messages || []).map(m => ({
+    role: m.role,
+    content: m.content || '',
+    images: m.role === 'user' && Array.isArray(m.images) ? m.images : [],
+  }));
+  const asstMsg = { role: 'assistant', content: '', reasoning: '', meta: '', error: '' };
+  sess.messages.push(asstMsg);
+  sess.updatedAt = Date.now();
+  setFreeChatSendBtnState(true);
+  renderFreeChatMessages(true);
+
+  freeChatAbortCtrl = new AbortController();
+  let lastRenderTs = 0;
+
+  try {
+    const resp = await fetch('/api/chat_stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: apiMessages,
+        enable_thinking: freeChatEnableThinking,
+        max_tokens: 8192,
+      }),
+      signal: freeChatAbortCtrl.signal,
+    });
+    if (!resp.ok || !resp.body) {
+      const errTxt = await resp.text().catch(() => `HTTP ${resp.status}`);
+      asstMsg.error = `请求失败 (${resp.status}): ${errTxt.slice(0, 300)}`;
+    } else {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        let dirty = false;
+        for (const rawLine of lines) {
+          const ln = rawLine.trim();
+          if (!ln.startsWith('data:')) continue;
+          const dataStr = ln.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') continue;
+          try {
+            const ev = JSON.parse(dataStr);
+            if (ev.type === 'delta') {
+              if (ev.reasoning) { asstMsg.reasoning += ev.reasoning; dirty = true; }
+              if (ev.content) { asstMsg.content += ev.content; dirty = true; }
+            } else if (ev.type === 'done') {
+              if (ev.tokens || ev.speed_tps) {
+                asstMsg.meta = `⚡ ${ev.speed_tps || 0} tok/s · ${ev.tokens || 0} toks · ${ev.elapsed || 0}s`;
+              }
+              dirty = true;
+            } else if (ev.type === 'error') {
+              asstMsg.error = ev.error || '生成出错';
+              dirty = true;
+            }
+          } catch (e) {}
+        }
+        const nowTs = Date.now();
+        if (dirty && nowTs - lastRenderTs >= 45) {
+          lastRenderTs = nowTs;
+          if (sess.id === freeChatActiveId) renderFreeChatMessages(false);
+        }
+      }
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      asstMsg.meta = (asstMsg.meta ? asstMsg.meta + ' · ' : '') + '已手动停止';
+    } else {
+      asstMsg.error = '连接异常: ' + String(e);
+    }
+  } finally {
+    sess.updatedAt = Date.now();
+    freeChatAbortCtrl = null;
+    setFreeChatSendBtnState(false);
+    saveFreeChatState();
+    renderFreeChatAll(false);
+    const inp = document.getElementById('freeChatInput');
+    if (inp) inp.focus();
+  }
+}
+
+function bindFreeChatEvents() {
+  const inp = document.getElementById('freeChatInput');
+  const box = document.getElementById('freeChatMessages');
+  const modalBox = document.getElementById('freeChatBox');
+  if (inp) {
+    inp.addEventListener('input', autoResizeFreeChatInput);
+    inp.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (!freeChatStreaming) sendFreeChatMsg();
+      }
+    });
+    inp.addEventListener('paste', (e) => {
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      const files = [];
+      for (const it of items) {
+        if (it.kind === 'file' && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) {
+        handleFreeChatImgPick(files);
+        e.preventDefault();
+      }
+    });
+  }
+  if (box) {
+    box.addEventListener('scroll', () => {
+      const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+      freeChatUserScrolledUp = dist > 60;
+    });
+  }
+  if (modalBox) {
+    modalBox.addEventListener('dragover', (e) => { e.preventDefault(); });
+    modalBox.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        handleFreeChatImgPick(e.dataTransfer.files);
+      }
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const m = document.getElementById('freeChatModal');
+      if (m && m.style.display === 'flex') closeFreeChatModal();
+    }
+  });
 }
 
 function escapeHtml(s) {
@@ -16507,6 +18003,8 @@ loadLocalVideoHistory(true);
 })();
 setInterval(pollLogs, 2000);
 setInterval(() => refreshStatus(false), 20000);
+setTimeout(() => { if (typeof refreshTgStatusUI === 'function') refreshTgStatusUI(); }, 800);
+setInterval(() => { if (typeof refreshTgStatusUI === 'function') refreshTgStatusUI(); }, 25000);
 
 // 全局统一滚轮防穿透锁：鼠标位于任意内部滚动框 / 输入框 / 日志框 / 历史列表 / 姿势库 / 弹窗内时，滚轮严格锁在当前框内，绝不把外层网页拖到底部
 (function initGlobalInnerScrollLock() {
@@ -17123,6 +18621,33 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             self._send_json(snap)
             return
 
+        if self.path.startswith("/api/tg_config"):
+            cfg_tg = {
+                "enabled": False,
+                "bot_token": "",
+                "api_base": os.environ.get("EASYCOLAB_TG_API_BASE", "http://192.168.8.198:8081"),
+                "allowed_user_ids": [],
+                "default_chat_id": 0,
+                "push_finished_media": True,
+                "push_deploy_alerts": True,
+                "send_lossless_doc": False,
+            }
+            if TG_CONFIG_FILE.is_file():
+                try:
+                    cfg_tg.update(json.loads(TG_CONFIG_FILE.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+            st_tg = {"online": False, "running": False, "bot_username": "", "last_error": ""}
+            if TG_STATUS_FILE.is_file():
+                try:
+                    raw_s = json.loads(TG_STATUS_FILE.read_text(encoding="utf-8"))
+                    if time.time() - float(raw_s.get("updated_at") or 0) < 90:
+                        st_tg.update(raw_s)
+                except Exception:
+                    pass
+            self._send_json({"ok": True, "config": cfg_tg, "status": st_tg})
+            return
+
         if self.path.startswith("/api/qwen_poses"):
             manifest_p = BASE_DIR / ".qwen_pose_library" / "manifest.json"
             items = []
@@ -17244,14 +18769,25 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 can_probe_now = (not _DEPLOY_STATE["running"]) or (primary_sess.get("name") == "dataset-sync")
                 if (not can_probe_now) or (not force and _LAST_METRICS_CACHE["data"] and (now - _LAST_METRICS_CACHE["timestamp"] < 12)):
                     metrics = _LAST_METRICS_CACHE["data"]
+                elif (not force) and (_LAST_METRICS_CACHE.get("err_ts", 0.0) > 0) and (now - _LAST_METRICS_CACHE.get("err_ts", 0.0) < 15):
+                    metrics = _LAST_METRICS_CACHE["data"]
                 else:
-                    try:
-                        metrics = _query_remote_metrics(primary_sess["name"])
-                        _LAST_METRICS_CACHE["data"] = metrics
-                        _LAST_METRICS_CACHE["timestamp"] = now
-                        cfg = _load_endpoint_cfg()
-                    except Exception:
-                        metrics = _LAST_METRICS_CACHE["data"]
+                    with _METRICS_PROBE_LOCK:
+                        now2 = time.time()
+                        if (not force and _LAST_METRICS_CACHE["data"] and (now2 - _LAST_METRICS_CACHE["timestamp"] < 12)):
+                            metrics = _LAST_METRICS_CACHE["data"]
+                        elif (not force) and (_LAST_METRICS_CACHE.get("err_ts", 0.0) > 0) and (now2 - _LAST_METRICS_CACHE.get("err_ts", 0.0) < 15):
+                            metrics = _LAST_METRICS_CACHE["data"]
+                        else:
+                            try:
+                                metrics = _query_remote_metrics(primary_sess["name"])
+                                _LAST_METRICS_CACHE["data"] = metrics
+                                _LAST_METRICS_CACHE["timestamp"] = time.time()
+                                _LAST_METRICS_CACHE["err_ts"] = 0.0
+                                cfg = _load_endpoint_cfg()
+                            except Exception:
+                                _LAST_METRICS_CACHE["err_ts"] = time.time()
+                                metrics = _LAST_METRICS_CACHE["data"]
             idle_sec = int(max(0.0, time.time() - float(cfg.get("last_activity_ts", time.time()) or time.time())))
             acc_info = _get_accounts_status(
                 force=force,
@@ -18453,6 +19989,94 @@ p.wait()
             self._send_json({"ok": True, "custom_models": items})
             return
 
+        if self.path == "/api/tg_config":
+            cur_tg = {}
+            if TG_CONFIG_FILE.is_file():
+                try:
+                    cur_tg = json.loads(TG_CONFIG_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    cur_tg = {}
+            ids_clean = [int(x) for x in (payload.get("allowed_user_ids") or []) if str(x).lstrip("-").isdigit()]
+            cur_tg.update({
+                "enabled": bool(payload.get("enabled", False)),
+                "bot_token": str(payload.get("bot_token") or "").strip(),
+                "api_base": str(payload.get("api_base") or "http://192.168.8.198:8081").strip().rstrip("/"),
+                "allowed_user_ids": ids_clean,
+                "push_finished_media": bool(payload.get("push_finished_media", True)),
+                "push_deploy_alerts": bool(payload.get("push_deploy_alerts", True)),
+                "send_lossless_doc": bool(payload.get("send_lossless_doc", False)),
+                "panel_url": f"http://127.0.0.1:{PANEL_PORT}",
+            })
+            if ids_clean and not cur_tg.get("default_chat_id"):
+                cur_tg["default_chat_id"] = ids_clean[0]
+            TG_CONFIG_FILE.write_text(json.dumps(cur_tg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                os.chmod(TG_CONFIG_FILE, 0o600)
+            except Exception:
+                pass
+            if cur_tg["enabled"] and cur_tg["bot_token"]:
+                _ensure_tg_bot_running()
+            self._send_json({"ok": True, "message": "✅ Telegram 配置已保存并热加载，3 秒内自动生效！"})
+            return
+
+        if self.path == "/api/tg_arm_bind":
+            cur_tg = json.loads(TG_CONFIG_FILE.read_text(encoding="utf-8")) if TG_CONFIG_FILE.is_file() else {}
+            cur_tg["arm_bind_until"] = time.time() + 120.0
+            cur_tg["enabled"] = True
+            TG_CONFIG_FILE.write_text(json.dumps(cur_tg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _ensure_tg_bot_running()
+            self._send_json({"ok": True, "message": "🔗 已开启 120 秒安全绑定窗口！请现在在手机 Telegram 给机器人发送 /start，即可自动锁死您的 User ID 白名单。"})
+            return
+
+        if self.path == "/api/tg_test":
+            cur_tg = json.loads(TG_CONFIG_FILE.read_text(encoding="utf-8")) if TG_CONFIG_FILE.is_file() else {}
+            tok = str(payload.get("bot_token") or cur_tg.get("bot_token") or "").strip()
+            base_u = str(payload.get("api_base") or cur_tg.get("api_base") or "http://192.168.8.198:8081").strip().rstrip("/")
+            req_ids = payload.get("allowed_user_ids")
+            ids = []
+            if isinstance(req_ids, list):
+                for x in req_ids:
+                    try:
+                        xi = int(x)
+                        if xi > 0:
+                            ids.append(xi)
+                    except Exception:
+                        pass
+            if not ids:
+                ids = cur_tg.get("allowed_user_ids") or []
+            cid = (ids[0] if ids else 0) or cur_tg.get("default_chat_id") or 0
+            if not tok or not cid:
+                self._send_json({"ok": False, "error": "请先填写 Bot Token 和授权 User ID（或先点一键自动绑定）！"})
+                return
+            try:
+                import tg_bot as _tgb
+                cli = _tgb.TgApiClient(tok, base_u)
+                r_s = cli.send_text(int(cid), f"✅ EasyColab G4 Studio 测试消息送达成功！\n• Bot API: {base_u}\n• 发送 /menu 即可打开全按钮遥控面板。")
+                if r_s.get("ok"):
+                    self._send_json({"ok": True, "message": f"✅ 测试消息已通过 {base_u} 成功发往 chat_id={cid}！"})
+                else:
+                    self._send_json({"ok": False, "error": f"[{base_u}] {r_s.get('description') or '发送失败'}"})
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"[{base_u}] {e}"})
+            return
+
+        if self.path == "/api/tg_logout_official":
+            tok = str(payload.get("bot_token") or "").strip()
+            if not tok:
+                self._send_json({"ok": False, "error": "Bot Token 不能为空"})
+                return
+            try:
+                req_lo = urllib.request.Request(f"https://api.telegram.org/bot{tok}/logOut", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req_lo, timeout=20) as rlo:
+                    dlo = json.loads(rlo.read().decode("utf-8", errors="replace"))
+                if dlo.get("ok"):
+                    self._send_json({"ok": True, "message": "✅ 已从官方 api.telegram.org 注销成功！现在可直接保存并连入本地 192.168.8.198:8081 (2GB 通道)。"})
+                else:
+                    self._send_json({"ok": False, "error": str(dlo.get("description") or "logOut 返回失败")})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)})
+            return
+
         if self.path == "/api/deploy":
             from_power_btn = bool(payload.get("from_power_btn", False))
             force_gpu = bool(payload.get("force_gpu", False))
@@ -18595,7 +20219,7 @@ p.wait()
             else:
                 u_txt = prompt or "请详细描述这张参考图的画面构图、人物穿搭、光影与氛围。"
                 messages = [{"role": "user", "content": _make_user_content(u_txt)}]
-                max_toks = 1024 if is_glm53 else 512
+                max_toks = 4096 if is_glm53 else 1024
                 extra_kw = {}
 
             req_body = {
@@ -18616,7 +20240,8 @@ p.wait()
             )
             t_req0 = time.time()
             try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                _direct_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with _direct_op.open(req, timeout=180) as resp:
                     d = json.loads(resp.read().decode("utf-8"))
                     elapsed_s = max(0.05, time.time() - t_req0)
                     msg = d.get("choices", [{}])[0].get("message", {})
@@ -18664,6 +20289,181 @@ p.wait()
                     })
             except Exception as e:
                 self._send_json({"error": str(e)})
+            return
+
+        if self.path == "/api/chat_stream":
+            raw_msgs = payload.get("messages") or []
+            enable_thinking = bool(payload.get("enable_thinking", False))
+            max_toks = int(payload.get("max_tokens") or 8192)
+            max_toks = max(256, min(32768, max_toks))
+            cfg = _load_endpoint_cfg()
+            raw_mid = str(cfg.get("model_id") or "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF")
+            is_glm53 = "glm-5.3" in f"{cfg.get('model_folder') or ''} {raw_mid}".lower()
+            eff_model = (
+                "glm-5.3-flash-uncensored-2.51bpw" if (is_glm53 and "2.51" in raw_mid) else (
+                    "glm-5.3-flash-uncensored-3.05bpw" if (is_glm53 and "3.05" in raw_mid) else (
+                        "glm-5.3-flash-uncensored-4.05bpw" if is_glm53 else raw_mid
+                    )
+                )
+            )
+            api_msgs = []
+            for m in raw_msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "user")
+                if role not in ("system", "user", "assistant"):
+                    continue
+                txt = str(m.get("content") or "")
+                imgs = [u for u in (m.get("images") or []) if isinstance(u, str) and u.startswith("data:image/")]
+                if role == "user" and imgs:
+                    parts = [{"type": "image_url", "image_url": {"url": u}} for u in imgs[:4]]
+                    parts.append({"type": "text", "text": txt or "请详细描述这张图片。"})
+                    api_msgs.append({"role": "user", "content": parts})
+                else:
+                    api_msgs.append({"role": role, "content": txt})
+            if not api_msgs:
+                api_msgs = [{"role": "user", "content": "你好！"}]
+
+            extra_kw: Dict[str, Any] = {}
+            if not enable_thinking:
+                extra_kw = {"reasoning_effort": "none"} if is_glm53 else {"chat_template_kwargs": {"enable_thinking": False}}
+
+            req_body = {
+                "model": eff_model,
+                "messages": api_msgs,
+                "max_tokens": max_toks,
+                "stream": True,
+                **extra_kw,
+            }
+            req = urllib.request.Request(
+                "http://127.0.0.1:30000/v1/chat/completions",
+                data=json.dumps(req_body, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    "Accept-Encoding": "identity",
+                    "Authorization": f"Bearer {cfg.get('api_key', 'sk-colab-ed28e54eb298d0c1')}",
+                },
+                method="POST",
+            )
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def _emit_sse(obj: Dict[str, Any]):
+                line = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(line)
+                self.wfile.flush()
+
+            t0 = time.time()
+            est_chunks = 0
+            usage_toks = 0
+            in_think_tag = False
+            pending_tag_buf = ""
+            try:
+                _direct_op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with _direct_op.open(req, timeout=300) as resp:
+                    for raw_b in resp:
+                        ln = raw_b.decode("utf-8", errors="replace").strip()
+                        if not ln.startswith("data:"):
+                            continue
+                        ds = ln[5:].strip()
+                        if not ds:
+                            continue
+                        if ds == "[DONE]":
+                            break
+                        try:
+                            chunk_obj = json.loads(ds)
+                        except Exception:
+                            continue
+                        if isinstance(chunk_obj.get("usage"), dict) and chunk_obj["usage"].get("completion_tokens"):
+                            usage_toks = int(chunk_obj["usage"]["completion_tokens"])
+                        choices = chunk_obj.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        r_txt = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
+                        c_txt = str(delta.get("content") or "")
+                        # 兼容把 <think>...</think> 内联在 content 里的模型输出
+                        if c_txt:
+                            pending_tag_buf += c_txt
+                            c_out = ""
+                            while pending_tag_buf:
+                                if not in_think_tag:
+                                    pos = pending_tag_buf.find("<think>")
+                                    if pos >= 0:
+                                        c_out += pending_tag_buf[:pos]
+                                        pending_tag_buf = pending_tag_buf[pos + 7:]
+                                        in_think_tag = True
+                                    elif "<think>".startswith(pending_tag_buf[-6:]):
+                                        keep = 0
+                                        for k in range(1, min(7, len(pending_tag_buf) + 1)):
+                                            if "<think>".startswith(pending_tag_buf[-k:]):
+                                                keep = k
+                                        c_out += pending_tag_buf[:-keep] if keep else pending_tag_buf
+                                        pending_tag_buf = pending_tag_buf[-keep:] if keep else ""
+                                        break
+                                    else:
+                                        c_out += pending_tag_buf
+                                        pending_tag_buf = ""
+                                else:
+                                    pos = pending_tag_buf.find("</think>")
+                                    if pos >= 0:
+                                        r_txt += pending_tag_buf[:pos]
+                                        pending_tag_buf = pending_tag_buf[pos + 8:]
+                                        in_think_tag = False
+                                    elif "</think>".startswith(pending_tag_buf[-7:]):
+                                        keep = 0
+                                        for k in range(1, min(8, len(pending_tag_buf) + 1)):
+                                            if "</think>".startswith(pending_tag_buf[-k:]):
+                                                keep = k
+                                        r_txt += pending_tag_buf[:-keep] if keep else pending_tag_buf
+                                        pending_tag_buf = pending_tag_buf[-keep:] if keep else ""
+                                        break
+                                    else:
+                                        r_txt += pending_tag_buf
+                                        pending_tag_buf = ""
+                            c_txt = c_out
+                        if r_txt or c_txt:
+                            est_chunks += 1
+                            _emit_sse({"type": "delta", "reasoning": r_txt, "content": c_txt})
+                if pending_tag_buf:
+                    if in_think_tag:
+                        _emit_sse({"type": "delta", "reasoning": pending_tag_buf, "content": ""})
+                    else:
+                        _emit_sse({"type": "delta", "reasoning": "", "content": pending_tag_buf})
+                elapsed = max(0.05, time.time() - t0)
+                toks = usage_toks if usage_toks > 0 else est_chunks
+                tps = round(toks / elapsed, 1) if toks > 0 else 0.0
+                _emit_sse({"type": "done", "tokens": toks, "speed_tps": tps, "elapsed": round(elapsed, 1)})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except urllib.error.HTTPError as he:
+                err_raw = he.read().decode("utf-8", errors="replace")[:400]
+                err_low = err_raw.lower()
+                if he.code == 524 or "524: a timeout occurred" in err_low:
+                    err_msg = (
+                        "⏳ 云端推理队列繁忙（排队等待超过 Cloudflare 100 秒超时 · HTTP 524）："
+                        "当前有其他任务（例如 DeepSeek Harness 写小说或并发子任务）正在占用单卡引擎。"
+                        "请稍等片刻或待其他任务空闲后，点击下方「🔄 重新生成」即可。"
+                    )
+                elif he.code in (502, 530) and ("<!doctype html" in err_low or "<html" in err_low or "cloudflare" in err_low):
+                    err_msg = f"云端隧道暂时不可达（HTTP {he.code}），请检查 Colab 实例状态后重试。"
+                else:
+                    err_msg = f"上游 HTTP {he.code}: {err_raw}"
+                try:
+                    _emit_sse({"type": "error", "error": err_msg})
+                except Exception:
+                    pass
+            except Exception as ex:
+                try:
+                    _emit_sse({"type": "error", "error": str(ex)})
+                except Exception:
+                    pass
             return
 
         if self.path == "/api/white_models/save":
@@ -22564,24 +24364,55 @@ def _ensure_macos_launch_agent():
         pass
 
 
+def _ensure_tg_bot_running():
+    if os.environ.get("EASYCOLAB_AUTOSTART_TG", "1") in ("0", "false", "False"):
+        return
+    if not TG_BOT_SCRIPT.is_file():
+        return
+    try:
+        out = subprocess.getoutput("pgrep -af 'tg_bot\\.py'")
+        if "tg_bot.py" in out:
+            return
+    except Exception:
+        pass
+    try:
+        lf = open(BASE_DIR / ".tg_bot.log", "a", encoding="utf-8")
+        subprocess.Popen(
+            [str(PYTHON_BIN), "-u", str(TG_BOT_SCRIPT)],
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
 def main():
     _ensure_macos_launch_agent()
-    # 确保 127.0.0.1:30000 本地固定转发网关已启动
+    # 确保 127.0.0.1:30000 (或 Docker 内 0.0.0.0:30000) 本地固定转发网关已启动
     from deploy_colab_model import ensure_local_proxy_running
     ensure_local_proxy_running(30000)
+    if TG_CONFIG_FILE.is_file():
+        try:
+            if json.loads(TG_CONFIG_FILE.read_text(encoding="utf-8")).get("enabled"):
+                _ensure_tg_bot_running()
+        except Exception:
+            pass
     _query_local_gdrive_info(force=True)
 
-    url = f"http://127.0.0.1:{PANEL_PORT}"
+    url = f"http://{PANEL_HOST}:{PANEL_PORT}"
     print("=" * 68)
     print(f" 🚀 Colab G4 可视化网页控制台已启动: {url}")
-    print("    • 本机永久固定 OpenAI API 地址: http://127.0.0.1:30000/v1")
+    print(f"    • 永久固定 OpenAI / Claude Code 网关: http://{PANEL_HOST}:30000/v1")
     print("=" * 68, flush=True)
 
-    if "--no-browser" not in sys.argv:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    if "--no-browser" not in sys.argv and sys.platform == "darwin":
+        threading.Timer(0.6, lambda: webbrowser.open(f"http://127.0.0.1:{PANEL_PORT}")).start()
 
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer(("127.0.0.1", PANEL_PORT), PanelRequestHandler)
+    server = ThreadingHTTPServer((PANEL_HOST, PANEL_PORT), PanelRequestHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,28 @@
+services:
+  easycolab-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: easycolab-studio
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+      - EASYCOLAB_HOST=0.0.0.0
+      - COLAB_PANEL_PORT=18080
+      - EASYCOLAB_PROXY_HOST=0.0.0.0
+      - EASYCOLAB_OUTPUT_DIR=/data/outputs
+      - EASYCOLAB_OUTPUT_DISPLAY_DIR=${EASYCOLAB_HOST_OUTPUT_DIR:-/mnt/user/homelab/rtx6000pro}
+      - EASYCOLAB_TG_API_BASE=${EASYCOLAB_TG_API_BASE:-http://192.168.8.198:8081}
+      - EASYCOLAB_AUTOSTART_TG=0
+      - PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring
+      - XDG_DATA_HOME=/data/config/xdg_data
+      - XDG_CONFIG_HOME=/data/config/xdg_config
+    volumes:
+      - /mnt/user/appdata/easycolab/src/colab_panel.py:/app/colab_panel.py:ro
+      - /mnt/user/appdata/easycolab/src/deploy_colab_model.py:/app/deploy_colab_model.py:ro
+      - /mnt/user/appdata/easycolab/src/tg_bot.py:/app/tg_bot.py:ro
+      - /mnt/user/appdata/easycolab/config:/data/config
+      - ${EASYCOLAB_HOST_OUTPUT_DIR:-/mnt/user/homelab/rtx6000pro}:/data/outputs
+      - /mnt/user/appdata/easycolab/poses:/app/.qwen_pose_library
+      - /mnt/user/appdata/telegram-bot-api:/var/lib/telegram-bot-api:ro

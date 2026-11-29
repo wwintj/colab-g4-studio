@@ -29,3 +29,7 @@ build_revised_agreement.py
 .deploy_live.pid
 .apple_face_detect
 .qwen_pose_library/
+.tg_bot_config.json
+.tg_bot_status.json
+.tg_bot_state.json
+.tg_bot.log
