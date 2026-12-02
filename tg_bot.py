@@ -6,10 +6,11 @@
 - 零第三方重依赖（纯 Python 标准库 + 可选 ffprobe/ffmpeg 提取视频尺寸与封面缩略图）
 - 严格白名单鉴权 (allowed_user_ids) + 网页端一键 120 秒安全绑定模式
 - 配置热重载 (.tg_bot_config.json)，在网页控制台修改保存后无需重启容器即刻生效
-- 全内联按钮菜单：查状态/算力、选模型+GPU一键开机/蹲守抢G4、一键关机、对话/看图反推、双引擎生图(H3 4K & Qwen-2.1 BF16)、3D控姿势、有声视频、2K超分与成品自动推送
+- 全内联按钮菜单：查状态/算力、选模型+GPU一键开机/蹲守抢G4、一键关机、对话/看图反推、H3 4K 生图、有声视频、2K超分与成品自动推送
 """
 
 import base64
+import html
 import http.client
 import json
 import mimetypes
@@ -33,7 +34,6 @@ CONFIG_FILE = BASE_DIR / ".tg_bot_config.json"
 STATUS_FILE = BASE_DIR / ".tg_bot_status.json"
 STATE_FILE = BASE_DIR / ".tg_bot_state.json"
 ENDPOINT_FILE = BASE_DIR / ".colab_endpoint.json"
-POSE_MANIFEST_FILE = BASE_DIR / ".qwen_pose_library" / "manifest.json"
 
 os.environ["no_proxy"] = "127.0.0.1,localhost,0.0.0.0,::1"
 os.environ["NO_PROXY"] = "127.0.0.1,localhost,0.0.0.0,::1"
@@ -42,13 +42,12 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SYS_OPENER = urllib.request.build_opener()
 
 MODELS_CATALOG = [
-    ("glm53", "⚡ GLM-5.3 321B (大脑/看图)", "MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3", "GLM-5.3-Flash-4.05bpw", "*.safetensors", 131072),
-    ("qwen38", "🧠 Qwen3.8 27B (大脑·快启)", "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF", "Huihui-Qwen3.8-27B-abliterated-GGUF", "Huihui-Qwen3.8-27B-abliterated-bf16.gguf", 262144),
-    ("h3img", "📸 MiniMax-H3-Image (4K生图)", "Comfy-Org/MiniMax-H3-Image", "MiniMax-H3-Image", "*.safetensors", 262144),
-    ("qwen21", "🎨 Qwen-Image-2.1 (BF16·3D控姿)", "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized", "Qwen-Image-2.1-Uncensored", "*.safetensors", 262144),
-    ("h3vid", "🎬 MiniMax-H3 (有声视频)", "MiniMaxAI/MiniMax-H3", "MiniMax-H3", "FL2VA/*.safetensors", 262144),
-    ("ref2va", "🕺 MiniMax-H3-Ref2VA (白模)", "MiniMaxAI/MiniMax-H3", "MiniMax-H3-Ref2VA", "Ref2VA/*.safetensors", 262144),
-    ("longcat", "🎭 LongCat-Avatar (数字人)", "meituan-longcat/LongCat-Video-Avatar-1.6", "LongCat-Video-Avatar-1.6", "base_model/*.safetensors", 262144),
+    ("qwen38", "🧠 Qwen3.8 · 大脑", "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF", "Huihui-Qwen3.8-27B-abliterated-GGUF", "Huihui-Qwen3.8-27B-abliterated-bf16.gguf", 262144),
+    ("glm53", "⚡ GLM-5.3 · 321B", "MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3", "GLM-5.3-Flash-4.05bpw", "*.safetensors", 131072),
+    ("h3img", "📸 H3-Image · 4K", "Comfy-Org/MiniMax-H3-Image", "MiniMax-H3-Image", "*.safetensors", 262144),
+    ("h3vid", "🎬 H3 · 有声视频", "MiniMaxAI/MiniMax-H3", "MiniMax-H3", "FL2VA/*.safetensors", 262144),
+    ("longcat", "🎭 LongCat · 数字人", "meituan-longcat/LongCat-Video-Avatar-1.6", "LongCat-Video-Avatar-1.6", "base_model/*.safetensors", 262144),
+    ("ref2va", "🕺 H3-Ref2VA · 白模", "MiniMaxAI/MiniMax-H3", "MiniMax-H3-Ref2VA", "Ref2VA/*.safetensors", 262144),
 ]
 MODEL_BY_KEY = {m[0]: m for m in MODELS_CATALOG}
 
@@ -66,11 +65,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 # 运行时内存态（按 chat_id 记录工作模式、最近参考图/提示词、已发送成品去重集合）
-USER_MODES: Dict[int, str] = {}           # chat_id -> auto|chat|h3_image|qwen_image|qwen_pose|video
+USER_MODES: Dict[int, str] = {}           # chat_id -> auto|chat|h3_image|video
 USER_LAST_PHOTO: Dict[int, str] = {}      # chat_id -> data:image/...;base64,...
 USER_LAST_PROMPT: Dict[int, str] = {}     # chat_id -> last prompt
 USER_LAST_FILE: Dict[int, str] = {}       # chat_id -> last generated filename
-USER_QWEN_RECIPE: Dict[int, str] = {}     # chat_id -> author|turbo
 SENT_MEDIA_FILES: set = set()
 SENT_LOCK = threading.Lock()
 ACTIVE_WATCH_THREADS: Dict[str, bool] = {}
@@ -327,13 +325,26 @@ class TgApiClient:
             if reply_markup and idx == len(chunks) - 1:
                 p["reply_markup"] = reply_markup
             last_res = self.call("sendMessage", p, timeout=25)
+            if not last_res.get("ok") and parse_mode == "HTML" and "parse" in str(last_res.get("description") or "").lower():
+                p_plain = {"chat_id": chat_id, "text": re.sub(r"<[^>]+>", "", ch)}
+                if reply_markup and idx == len(chunks) - 1:
+                    p_plain["reply_markup"] = reply_markup
+                last_res = self.call("sendMessage", p_plain, timeout=25)
         return last_res
 
-    def edit_text(self, chat_id: int, message_id: int, text: str, reply_markup: Optional[dict] = None) -> Dict[str, Any]:
+    def edit_text(self, chat_id: int, message_id: int, text: str, reply_markup: Optional[dict] = None, parse_mode: str = "") -> Dict[str, Any]:
         p: Dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text[:4000]}
+        if parse_mode:
+            p["parse_mode"] = parse_mode
         if reply_markup is not None:
             p["reply_markup"] = reply_markup
-        return self.call("editMessageText", p, timeout=20)
+        res = self.call("editMessageText", p, timeout=20)
+        if not res.get("ok") and parse_mode == "HTML" and "parse" in str(res.get("description") or "").lower():
+            p_plain: Dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": re.sub(r"<[^>]+>", "", text)[:4000]}
+            if reply_markup is not None:
+                p_plain["reply_markup"] = reply_markup
+            res = self.call("editMessageText", p_plain, timeout=20)
+        return res
 
     def answer_callback(self, callback_query_id: str, text: str = ""):
         self.call("answerCallbackQuery", {"callback_query_id": callback_query_id, "text": text[:180]}, timeout=10)
@@ -430,10 +441,7 @@ def send_media_file(
                         {"text": "📥 无损原图", "callback_data": f"act:doc:{fname[:50]}"},
                     ],
                     [
-                        {"text": "🕺 Qwen换3D姿势", "callback_data": f"act:pose_from:{fname[:46]}"},
                         {"text": "🎬 变H3有声视频", "callback_data": f"act:vid_from:{fname[:46]}"},
-                    ],
-                    [
                         {"text": "🎛️ 主菜单", "callback_data": "menu:main"},
                         {"text": "⏻ 一键关机", "callback_data": "act:stop_all"},
                     ],
@@ -501,49 +509,108 @@ def send_media_file(
     return False
 
 
+def _he(val: Any) -> str:
+    return html.escape(str(val or ""), quote=False)
+
+
+def _short_gpu_name(name: str) -> str:
+    s = str(name or "").strip()
+    if not s:
+        return "GPU"
+    if "RTX PRO 6000" in s.upper():
+        return "RTX PRO 6000"
+    s = re.sub(r"^NVIDIA\s+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+Blackwell Server Edition$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^Tesla\s+", "", s, flags=re.IGNORECASE)
+    return s[:28]
+
+
+def _pct_bar(pct: float, width: int = 10) -> str:
+    p = max(0.0, min(100.0, float(pct or 0.0)))
+    filled = int(round(p * width / 100.0))
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def _fetch_status_safe(panel_url: str, force: bool = False) -> Tuple[Dict[str, Any], bool]:
+    """优先拉取实时状态；若远端内核繁忙导致 force=1 超时，自动无缝回退本地缓存状态，绝不直接报 timed out"""
+    if force:
+        st = panel_api(panel_url, "/api/status?force=1", timeout=12)
+        if isinstance(st, dict) and not st.get("error") and "sessions" in st:
+            return st, False
+    st_cached = panel_api(panel_url, "/api/status", timeout=6)
+    if isinstance(st_cached, dict) and not st_cached.get("error") and "sessions" in st_cached:
+        return st_cached, force
+    return (st_cached if isinstance(st_cached, dict) else {"error": "面板无响应"}), False
+
+
 def build_main_menu(chat_id: int, cfg: Dict[str, Any]) -> Tuple[str, dict]:
     cur_mode = USER_MODES.get(chat_id, "auto")
     mode_labels = {
-        "auto": "🤖 自动跟随云端当前模型",
-        "chat": "🧠 大脑对话 / 看图反推 (GLM-5.3 / Qwen3.8)",
-        "h3_image": "📸 引擎A：MiniMax-H3-Image 4K 生图/换装",
-        "qwen_image": "🎨 引擎B：Qwen-Image-2.1 满血BF16 生图/改图",
-        "qwen_pose": "🕺 引擎B：Qwen-Image-2.1 3D人偶控姿势",
-        "video": "🎬 MiniMax-H3 有声视频 (文生/首帧)",
+        "auto": "自动跟随云端模型",
+        "chat": "大脑对话 · 看图反推",
+        "h3_image": "MiniMax-H3 4K 生图",
+        "video": "MiniMax-H3 有声视频",
     }
     push_on = bool(cfg.get("push_finished_media", True))
-    q_rec = USER_QWEN_RECIPE.get(chat_id, "author")
+    chan = "本地 2GB 直连" if _is_lan_url(cfg.get("api_base", "")) else "官方 API"
+
+    # 快速拉取缓存状态（<= 5.5s，绝不阻塞菜单弹出）
+    st = panel_api(cfg.get("panel_url", "http://127.0.0.1:18080"), "/api/status", timeout=5.5)
+    node_block = ""
+    if isinstance(st, dict) and "sessions" in st:
+        sessions = st.get("sessions") or []
+        cu = st.get("cu_info") or {}
+        bal = cu.get("paid_balance")
+        rate = float(cu.get("burn_rate_hourly") or 0.0)
+        bal_s = f"{float(bal):.2f} CU" if bal is not None else "--"
+        dep_run = bool((st.get("deploy_state") or {}).get("running"))
+        if sessions:
+            met = st.get("metrics") if isinstance(st.get("metrics"), dict) else {}
+            gpu_d = met.get("gpu") if isinstance(met.get("gpu"), dict) else {}
+            gpu_s = _short_gpu_name(gpu_d.get("name") or sessions[0].get("gpu") or "GPU")
+            act_m = (st.get("endpoint_cfg") or {}).get("model_folder") or (st.get("endpoint_cfg") or {}).get("model_id") or "云端服务"
+            node_line = f"🟢 <b>在线</b> · <code>{_he(gpu_s)}</code>\n🧩 模型　<code>{_he(act_m)}</code>"
+        elif dep_run:
+            node_line = "⏳ <b>开机 / 抢卡队列中…</b>"
+        else:
+            node_line = "⚪ <b>已关机</b>  <i>· 0.00 CU/h</i>"
+        cu_line = f"💎 算力　<code>{_he(bal_s)}</code>" + (f"  <i>({rate:.1f} CU/h)</i>" if rate > 0 else "")
+        node_block = f"\n<blockquote>{node_line}\n{cu_line}</blockquote>\n"
+
     txt = (
-        "🎛️ EasyColab G4 Studio · Telegram 中控台\n"
-        f"• 当前交互模式：{mode_labels.get(cur_mode, cur_mode)}\n"
-        f"• Qwen2.1 采样档位：{'⚡ 8步 Turbo 极速' if q_rec == 'turbo' else '🏆 50步 作者满血质感'}\n"
-        f"• 成品自动推送：{'✅ 开启' if push_on else '⚪ 关闭'}  |  通道：{'🏠 本地 2GB' if _is_lan_url(cfg.get('api_base','')) else '🌐 官方 API'}\n\n"
-        "💡 直接发送【文字】或【图片+文字】即可对话 / 出图 / 控姿势 / 生视频！"
+        "<b>EasyColab G4 Studio</b>  <i>· 中控台</i>\n"
+        f"{node_block}\n"
+        "<b>交互配置</b>\n"
+        f"<blockquote>模式　<code>{_he(mode_labels.get(cur_mode, cur_mode))}</code>\n"
+        f"推送　<code>{'自动开启' if push_on else '已关闭'} · {chan}</code></blockquote>\n\n"
+        "<i>直接发送文字或图片即可对话、生图或生成视频</i>"
     )
+
+    def _mbtn(m_key: str, lbl: str) -> dict:
+        prefix = "✓ " if cur_mode == m_key else ""
+        return {"text": f"{prefix}{lbl}", "callback_data": f"mode:{m_key}"}
+
     kb = {
         "inline_keyboard": [
             [
-                {"text": "📊 状态与算力", "callback_data": "act:status"},
+                {"text": "📊 实时监控", "callback_data": "act:status"},
                 {"text": "🚀 开机 / 切模型", "callback_data": "menu:boot"},
-                {"text": "⏻ 一键关机", "callback_data": "act:stop_all"},
             ],
             [
-                {"text": "🧠 大脑对话", "callback_data": "mode:chat"},
-                {"text": "📸 H3 4K生图", "callback_data": "mode:h3_image"},
-                {"text": "🎨 Qwen2.1生图", "callback_data": "mode:qwen_image"},
+                _mbtn("auto", "自动模式"),
+                _mbtn("chat", "大脑对话"),
             ],
             [
-                {"text": "🕺 Qwen 3D控姿", "callback_data": "mode:qwen_pose"},
-                {"text": "🎬 H3有声视频", "callback_data": "mode:video"},
-                {"text": "🤖 自动模式", "callback_data": "mode:auto"},
+                _mbtn("h3_image", "H3 4K 生图"),
+                _mbtn("video", "H3 有声视频"),
             ],
             [
-                {"text": f"⚡ Qwen档位: {'8步' if q_rec == 'turbo' else '50步'}", "callback_data": "act:toggle_qwen_recipe"},
-                {"text": "🕒 最近成品(5)", "callback_data": "act:recent"},
-                {"text": "🛑 停止任务", "callback_data": "act:stop_task"},
+                {"text": "🕒 最近成品", "callback_data": "act:recent"},
+                {"text": f"📤 推送: {'开' if push_on else '关'}", "callback_data": "act:toggle_push"},
             ],
             [
-                {"text": f"📤 成品自动推送: {'✅开' if push_on else '⚪关'}", "callback_data": "act:toggle_push"},
+                {"text": "🛑 停任务", "callback_data": "act:stop_task"},
+                {"text": "⏻ 关机", "callback_data": "act:stop_all"},
             ],
         ]
     }
@@ -557,8 +624,13 @@ def build_boot_model_menu() -> Tuple[str, dict]:
         for m in MODELS_CATALOG[i:i + 2]:
             row.append({"text": m[1], "callback_data": f"bootm:{m[0]}"})
         rows.append(row)
-    rows.append([{"text": "⬅️ 返回主菜单", "callback_data": "menu:main"}])
-    return "🚀 请选择要启动/切换的云端模型（已存 20T 云盘均自动 16 路极速拉取）：", {"inline_keyboard": rows}
+    rows.append([{"text": "← 返回主菜单", "callback_data": "menu:main"}])
+    txt = (
+        "<b>🚀 选择云端模型</b>\n\n"
+        "<blockquote>点选目标模型即可开机或热切换\n"
+        "已存 20TB 云盘的模型将自动极速拉取</blockquote>"
+    )
+    return txt, {"inline_keyboard": rows}
 
 
 def build_boot_gpu_menu(model_key: str) -> Tuple[str, dict]:
@@ -567,119 +639,208 @@ def build_boot_gpu_menu(model_key: str) -> Tuple[str, dict]:
     kb = {
         "inline_keyboard": [
             [
-                {"text": "🔥 G4 (96GB 满血主力)", "callback_data": f"bootg:{model_key}:G4:0"},
-                {"text": "🔁 G4 蹲守抢卡 (推荐)", "callback_data": f"bootg:{model_key}:G4:1"},
+                {"text": "🔥 G4 96GB · 立即开机", "callback_data": f"bootg:{model_key}:G4:0"},
             ],
             [
-                {"text": "⚡ H100 (80GB)", "callback_data": f"bootg:{model_key}:H100:0"},
-                {"text": "🚀 A100 (40/80GB)", "callback_data": f"bootg:{model_key}:A100:0"},
+                {"text": "🔁 G4 96GB · 蹲守抢卡（推荐）", "callback_data": f"bootg:{model_key}:G4:1"},
             ],
             [
-                {"text": "⬅️ 重选模型", "callback_data": "menu:boot"},
+                {"text": "⚡ H100 · 80GB", "callback_data": f"bootg:{model_key}:H100:0"},
+                {"text": "🚀 A100 · 40/80GB", "callback_data": f"bootg:{model_key}:A100:0"},
+            ],
+            [
+                {"text": "← 重选模型", "callback_data": "menu:boot"},
                 {"text": "🎛️ 主菜单", "callback_data": "menu:main"},
             ],
         ]
     }
-    return f"🎮 已选模型：{lbl}\n请选择目标 Colab GPU（勾选「蹲守抢卡」会在 503 满池时后台温柔重试，抢到立刻发消息通知您）：", kb
+    txt = (
+        "<b>🎮 选择目标算力卡</b>\n\n"
+        f"<blockquote>🧩 已选模型　<code>{_he(lbl)}</code>\n"
+        "💡 推荐「蹲守抢卡」：遇到 503 满池将后台自动排队，抢到并就绪后推送完整硬件状态</blockquote>"
+    )
+    return txt, kb
 
 
-def _load_pose_picks() -> List[Dict[str, str]]:
-    if not POSE_MANIFEST_FILE.is_file():
-        return []
-    try:
-        items = json.loads(POSE_MANIFEST_FILE.read_text(encoding="utf-8"))
-        if not isinstance(items, list):
-            return []
-        curated = [x for x in items if x.get("src_cat") == "精选55"]
-        pool = curated if len(curated) >= 12 else items
-        # 挑 12 个有代表性的常见姿势（站/坐/跪/蹲/躺/芭蕾等）
-        wanted_kw = [
-            ("kneeling side", "跪姿侧身"),
-            ("kneeling leaning", "跪姿后仰"),
-            ("seated on floor", "坐姿地面"),
-            ("sitting", "自然坐姿"),
-            ("squatting", "蹲姿"),
-            ("crawling", "俯身撑地"),
-            ("laying back", "仰躺舒展"),
-            ("prone", "俯卧抬头"),
-            ("leaning", "倚靠回眸"),
-            ("standing", "经典站姿"),
-            ("bent over", "前倾伸展"),
-            ("jumping", "动感跃起"),
-        ]
-        picks = []
-        used = set()
-        for kw, cn in wanted_kw:
-            for it in pool:
-                if it["file"] in used:
-                    continue
-                if kw in str(it.get("name") or "").lower():
-                    picks.append({"file": it["file"], "name": it["name"], "label": f"{cn} ({it['name'][:14]})"})
-                    used.add(it["file"])
-                    break
-        for it in pool:
-            if len(picks) >= 12:
-                break
-            if it["file"] not in used:
-                picks.append({"file": it["file"], "name": it["name"], "label": f"{it.get('cat','姿势')} · {it['name'][:14]}"})
-                used.add(it["file"])
-        return picks[:12]
-    except Exception:
-        return []
+def _fmt_dur(sec: float) -> str:
+    s = max(1, int(round(float(sec or 0))))
+    if s >= 3600:
+        h, rem = divmod(s, 3600)
+        m, rem_s = divmod(rem, 60)
+        return f"{h}小时{m}分{rem_s}秒" if rem_s else f"{h}小时{m}分"
+    if s >= 60:
+        m, rem_s = divmod(s, 60)
+        return f"{m}分{rem_s}秒" if rem_s else f"{m}分"
+    return f"{s}秒"
 
 
-def build_pose_picker_menu() -> Tuple[str, dict]:
-    picks = _load_pose_picks()
-    rows = []
-    for i in range(0, len(picks), 2):
-        row = []
-        for idx in range(i, min(i + 2, len(picks))):
-            row.append({"text": f"🕺 {picks[idx]['label']}", "callback_data": f"qpose:{idx}"})
-        rows.append(row)
-    rows.append([
-        {"text": "🎲 随机精选姿势", "callback_data": "qpose:rand"},
-        {"text": "🎛️ 主菜单", "callback_data": "menu:main"},
-    ])
-    return "🕺 已收到角色原图！请点选一个 3D 姿势（云端 GPU 自动转素白模防串脸，25步 VNCCS 出图）：", {"inline_keyboard": rows}
+def _format_hw_card_html(st: Dict[str, Any], compact: bool = False) -> str:
+    """将硬件指标渲染为精致的 Telegram HTML <blockquote> 卡片（带图形化进度条）"""
+    sessions = st.get("sessions") or []
+    met = st.get("metrics") if isinstance(st.get("metrics"), dict) else {}
+    gpu_d = met.get("gpu") if isinstance(met.get("gpu"), dict) else {}
+    cpu_d = met.get("cpu") if isinstance(met.get("cpu"), dict) else {}
+    ram_d = met.get("ram") if isinstance(met.get("ram"), dict) else {}
+    shm_d = met.get("shm") if isinstance(met.get("shm"), dict) else {}
+    ssd_d = met.get("disk_content") if isinstance(met.get("disk_content"), dict) else {}
+
+    blocks: List[str] = []
+
+    gpu_name = _short_gpu_name(
+        gpu_d.get("name") or (sessions[0].get("gpu") or sessions[0].get("hardware") if sessions else "")
+    )
+    if gpu_d.get("total_gb"):
+        v_u = float(gpu_d.get("used_gb") or 0)
+        v_t = float(gpu_d.get("total_gb") or 0)
+        v_p = float(gpu_d.get("pct") or (v_u * 100.0 / max(0.1, v_t)))
+        extras: List[str] = []
+        if gpu_d.get("temp") not in (None, ""):
+            extras.append(f"{_he(gpu_d['temp'])}°C")
+        pwr_raw = str(gpu_d.get("power") or "").strip()
+        if pwr_raw:
+            m_w = re.match(r"([0-9]+(?:\.[0-9]+)?)\s*W", pwr_raw)
+            if m_w:
+                extras.append(f"{round(float(m_w.group(1)))}W")
+        ext_s = f"  <i>{' · '.join(extras)}</i>" if extras else ""
+        blocks.append(
+            f"🎮 <b>{_he(gpu_name)}</b>{ext_s}\n"
+            f"<code>{_pct_bar(v_p)}</code>  <b>{v_p:.0f}%</b>  <i>{v_u:.1f} / {v_t:.1f} GB</i>"
+        )
+    elif gpu_name and gpu_name != "GPU":
+        blocks.append(f"🎮 <b>{_he(gpu_name)}</b>")
+
+    sys_lines: List[str] = []
+    if cpu_d:
+        c_model = str(cpu_d.get("model") or "").strip()
+        c_cores = cpu_d.get("cores")
+        c_load = cpu_d.get("load_1m")
+        parts: List[str] = []
+        if c_cores:
+            parts.append(f"{c_cores}核")
+        if c_load is not None:
+            parts.append(f"负载 {c_load}")
+        meta = f"  <i>{' · '.join(parts)}</i>" if parts else ""
+        sys_lines.append(f"🧠 <b>{_he(c_model or 'CPU')}</b>{meta}")
+
+    if ram_d.get("total_gb"):
+        r_u = float(ram_d.get("used_gb") or 0)
+        r_t = float(ram_d.get("total_gb") or 0)
+        r_p = float(ram_d.get("pct") or (r_u * 100.0 / max(0.1, r_t)))
+        if compact:
+            sys_lines.append(f"💾 <b>内存</b>　<code>{r_u:.1f} / {r_t:.1f} GB</code>  <i>({r_p:.0f}%)</i>")
+        else:
+            sys_lines.append(
+                f"💾 <b>系统内存</b>\n"
+                f"<code>{_pct_bar(r_p)}</code>  <b>{r_p:.0f}%</b>  <i>{r_u:.1f} / {r_t:.1f} GB</i>"
+            )
+
+    if shm_d.get("total_gb"):
+        s_u = float(shm_d.get("used_gb") or 0)
+        s_t = float(shm_d.get("total_gb") or 0)
+        s_p = float(shm_d.get("pct") or (s_u * 100.0 / max(0.1, s_t)))
+        s_f = float(shm_d.get("free_gb") if shm_d.get("free_gb") is not None else max(0.0, s_t - s_u))
+        if compact:
+            sys_lines.append(f"⚡ <b>SHM</b>　<code>{s_u:.1f} / {s_t:.1f} GB</code>  <i>(余 {s_f:.1f}G)</i>")
+        else:
+            sys_lines.append(
+                f"⚡ <b>内存盘 /dev/shm</b>\n"
+                f"<code>{_pct_bar(s_p)}</code>  <b>{s_p:.0f}%</b>  <i>{s_u:.1f} / {s_t:.1f} GB (余 {s_f:.1f}G)</i>"
+            )
+
+    if ssd_d.get("total_gb"):
+        d_u = float(ssd_d.get("used_gb") or 0)
+        d_t = float(ssd_d.get("total_gb") or 0)
+        d_p = float(ssd_d.get("pct") or (d_u * 100.0 / max(0.1, d_t)))
+        d_f = float(ssd_d.get("free_gb") if ssd_d.get("free_gb") is not None else max(0.0, d_t - d_u))
+        if compact:
+            sys_lines.append(f"💿 <b>SSD</b>　<code>{d_u:.1f} / {d_t:.1f} GB</code>  <i>(余 {d_f:.1f}G)</i>")
+        else:
+            sys_lines.append(
+                f"💿 <b>本地 SSD /content</b>\n"
+                f"<code>{_pct_bar(d_p)}</code>  <b>{d_p:.0f}%</b>  <i>{d_u:.1f} / {d_t:.1f} GB (余 {d_f:.1f}G)</i>"
+            )
+
+    if sys_lines:
+        blocks.append("\n".join(sys_lines))
+    if not blocks:
+        return ""
+    return "<blockquote>" + "\n\n".join(blocks) + "</blockquote>"
+
+
+def _build_ready_card_html(title: str, model_name: str, st: Dict[str, Any], elap_sec: float = 0.0, footer: str = "") -> str:
+    cu = st.get("cu_info") if isinstance(st.get("cu_info"), dict) else {}
+    bal = cu.get("paid_balance")
+    rate = float(cu.get("burn_rate_hourly") or 0.0)
+    email = str((st.get("account_info") or {}).get("active_email") or "").strip()
+    dur_tag = f"  <i>· 耗时 {_fmt_dur(elap_sec)}</i>" if elap_sec and elap_sec > 0 else ""
+
+    top_lines = [f"🧩 模型　<code>{_he(model_name or 'GPU 实例')}</code>"]
+    if bal is not None:
+        sub = f"{rate:.1f} CU/h" + (f" · {_he(email)}" if email else "")
+        top_lines.append(f"💎 算力　<code>{float(bal):.2f} CU</code>  <i>({sub})</i>")
+
+    parts = [
+        f"<b>{_he(title)}</b>{dur_tag}",
+        "<blockquote>" + "\n".join(top_lines) + "</blockquote>",
+    ]
+    hw_card = _format_hw_card_html(st, compact=True)
+    if hw_card:
+        parts.append("<b>节点硬件</b>\n" + hw_card)
+    if footer:
+        parts.append(f"<i>{_he(footer)}</i>")
+    return "\n\n".join(parts)
 
 
 def format_status_text(panel_url: str) -> str:
-    st = panel_api(panel_url, "/api/status?force=1", timeout=25)
+    st, is_cached = _fetch_status_safe(panel_url, force=True)
     if not st or st.get("error"):
-        return f"❌ 获取状态失败：{st.get('error', '面板无响应')}"
+        return f"<b>❌ 获取状态失败</b>\n<blockquote><code>{_he(st.get('error', '面板无响应'))}</code></blockquote>"
     sessions = st.get("sessions") or []
     cu = st.get("cu_info") or {}
     cfg_ep = st.get("endpoint_cfg") or {}
     dep = st.get("deploy_state") or {}
     gd = st.get("gdrive_info") or {}
-    met = st.get("metrics") or {}
+    email = str((st.get("account_info") or {}).get("active_email") or "").strip()
 
     bal = cu.get("paid_balance")
     rate = float(cu.get("burn_rate_hourly") or 0.0)
     bal_s = f"{float(bal):.2f} CU" if bal is not None else "未知"
     active_m = cfg_ep.get("model_folder") or cfg_ep.get("model_id") or "未指定"
-    sess_line = (
-        f"🟢 运行中：{', '.join(s.get('name','?') + '(' + s.get('hardware','GPU') + ')' for s in sessions)}"
-        if sessions else "⚪ 已关机（0 活跃实例 · 0.00 CU/h）"
-    )
-    lines = [
-        "📊 EasyColab G4 Studio 实时状态",
-        f"• 实例状态：{sess_line}",
-        f"• 当前模型：{active_m}",
-        f"• 算力余额：{bal_s}（速率 {rate:.2f} CU/h）",
+
+    head_tag = "  <i>· 缓存快照</i>" if is_cached else "  <i>· 实时</i>"
+    summary_lines: List[str] = []
+    if sessions:
+        s_names = ", ".join(f"{s.get('name', 'gpu')} ({s.get('gpu') or s.get('hardware') or 'GPU'})" for s in sessions)
+        summary_lines.append(f"🟢 <b>运行中</b> · <code>{_he(s_names)}</code>")
+        summary_lines.append(f"🧩 模型　<code>{_he(active_m)}</code>")
+    elif dep.get("running"):
+        summary_lines.append("⏳ <b>开机 / 抢卡执行中…</b>")
+    else:
+        summary_lines.append("⚪ <b>已关机</b>  <i>· 0 活跃实例</i>")
+
+    cu_sub = f"{rate:.2f} CU/h" + (f" · {_he(email)}" if email else "")
+    summary_lines.append(f"💎 算力　<code>{_he(bal_s)}</code>  <i>({cu_sub})</i>")
+
+    parts = [
+        f"<b>📊 节点监控</b>{head_tag}",
+        "<blockquote>" + "\n".join(summary_lines) + "</blockquote>",
     ]
-    if met and met.get("vram_total_mb"):
-        v_used = float(met.get("vram_used_mb") or 0) / 1024.0
-        v_tot = float(met.get("vram_total_mb") or 0) / 1024.0
-        lines.append(f"• GPU 显存：{v_used:.1f} / {v_tot:.1f} GB")
-    if gd and gd.get("total_gb"):
-        used_g = float(gd.get("used_gb") or 0)
-        tot_g = float(gd.get("total_gb") or 0)
-        tot_s = f"{tot_g/1024:.0f}TB" if tot_g >= 1024 else f"{tot_g:.0f}GB"
-        lines.append(f"• 20T 云盘：{used_g:.1f} GB / {tot_s}（已存 {len(gd.get('drive_folders') or [])} 个模型）")
+    if sessions:
+        hw_card = _format_hw_card_html(st, compact=False)
+        if hw_card:
+            parts.append("<b>硬件负载</b>\n" + hw_card)
+
+    gd_q = gd.get("quota") if isinstance(gd.get("quota"), dict) else gd
+    if gd_q and gd_q.get("total_gb"):
+        used_g = float(gd_q.get("used_gb") or 0)
+        tot_g = float(gd_q.get("total_gb") or 0)
+        tot_s = f"{tot_g/1024:.0f} TB" if tot_g >= 1024 else f"{tot_g:.0f} GB"
+        n_mod = len(gd.get("drive_folders") or [])
+        parts.append(f"<blockquote>☁️ <b>20TB 云盘</b>　<code>{used_g:.1f} GB / {tot_s}</code>  <i>· {n_mod} 个模型</i></blockquote>")
+
     if dep.get("running"):
-        lines.append("• 后台部署：⏳ 正在执行开机/抢卡任务中...")
-    return "\n".join(lines)
+        parts.append("<i>⏳ 后台正在执行开机/抢卡任务，完成后将自动推送通知</i>")
+    return "\n\n".join(parts)
 
 
 def _track_deploy_and_notify(api: TgApiClient, cfg: Dict[str, Any], chat_id: int, msg_id: int, label: str, gpu: str, retry_forever: bool):
@@ -702,24 +863,42 @@ def _track_deploy_and_notify(api: TgApiClient, cfg: Dict[str, Any], chat_id: int
         elap = int(time.time() - t0)
         if dep.get("running"):
             cur_txt = (
-                f"🚀 正在部署 {label} ({gpu}{'·蹲守抢卡' if retry_forever else ''})\n"
-                f"⏱ 已耗时：{elap}s\n"
-                f"📜 最新进度：{tail_snippet or '初始化中...'}"
+                f"<b>🚀 正在部署</b>  <i>· {_fmt_dur(elap)}</i>\n\n"
+                f"<blockquote>🧩 模型　<code>{_he(label)}</code>\n"
+                f"🎮 算力　<code>{_he(gpu)}{' · 蹲守抢卡' if retry_forever else ''}</code>\n"
+                f"📜 进度　<i>{_he(tail_snippet or '初始化中...')}</i></blockquote>"
             )
             if cur_txt != last_txt:
                 last_txt = cur_txt
-                api.edit_text(chat_id, msg_id, cur_txt, {"inline_keyboard": [[{"text": "🛑 停止部署/抢卡", "callback_data": "act:stop_deploy"}]]})
+                api.edit_text(
+                    chat_id,
+                    msg_id,
+                    cur_txt,
+                    {"inline_keyboard": [[{"text": "🛑 停止部署 / 抢卡", "callback_data": "act:stop_deploy"}]]},
+                    parse_mode="HTML",
+                )
             continue
         rc = dep.get("exit_code")
         if rc == 0:
+            st_ok, _ = _fetch_status_safe(panel_url, force=True)
+            card_html = _build_ready_card_html(
+                f"🎉 {label} 已就绪上线",
+                label,
+                st_ok if isinstance(st_ok, dict) and "sessions" in st_ok else st,
+                elap_sec=elap,
+                footer="现在可以直接发文字或图片开始使用",
+            )
             _, kb = build_main_menu(chat_id, load_config())
-            api.edit_text(chat_id, msg_id, f"✅ {label} ({gpu}) 已就绪并上线！（耗时 {elap}s）\n现在可以直接发文字/发图使用。", kb)
+            api.edit_text(chat_id, msg_id, card_html, kb, parse_mode="HTML")
         else:
             api.edit_text(
                 chat_id,
                 msg_id,
-                f"❌ {label} ({gpu}) 启动未成功 (exit={rc})\n最后日志：{tail_snippet or '请查看网页控制台日志'}",
-                {"inline_keyboard": [[{"text": "🔁 改用蹲守抢G4重试", "callback_data": "menu:boot"}, {"text": "🎛️ 主菜单", "callback_data": "menu:main"}]]},
+                f"<b>❌ 启动未成功</b>  <i>(exit={rc})</i>\n\n"
+                f"<blockquote>🧩 模型　<code>{_he(label)} ({_he(gpu)})</code>\n"
+                f"📜 日志　<code>{_he(tail_snippet or '请查看网页控制台日志')}</code></blockquote>",
+                {"inline_keyboard": [[{"text": "🔁 改用蹲守抢G4", "callback_data": "menu:boot"}, {"text": "🎛️ 主菜单", "callback_data": "menu:main"}]]},
+                parse_mode="HTML",
             )
         return
 
@@ -787,8 +966,6 @@ def _resolve_effective_mode(chat_id: int, panel_url: str) -> str:
         return m
     st = panel_api(panel_url, "/api/status", timeout=8)
     mf = str((st.get("endpoint_cfg") or {}).get("model_folder") or "").lower()
-    if "qwen-image-2.1" in mf:
-        return "qwen_image"
     if "minimax-h3-image" in mf:
         return "h3_image"
     if "minimax-h3" in mf or "longcat" in mf:
@@ -803,8 +980,6 @@ def _dispatch_generation(
     eff_mode: str,
     prompt: str,
     photo_b64: str = "",
-    pose_file: str = "",
-    pose_label: str = "",
 ):
     panel_url = cfg["panel_url"]
     if prompt:
@@ -856,41 +1031,6 @@ def _dispatch_generation(
             "ref_images_b64": [photo_b64] if photo_b64 else [],
         })
         title_tag = "MiniMax-H3-Image 4K 生图" + ("(锁脸改图)" if photo_b64 else "")
-    elif eff_mode in ("qwen_image", "qwen_pose"):
-        q_rec = USER_QWEN_RECIPE.get(chat_id, "author")
-        is_pose = (eff_mode == "qwen_pose" or bool(pose_file))
-        is_edit = (not is_pose and bool(photo_b64))
-        sub_m = "pose" if is_pose else ("edit" if is_edit else "t2i")
-        if is_pose:
-            steps, cfg_v, samp, sched = 25, 1.0, "euler", "simple"
-            l1, l2, res_s = "VNCCS_QI2_PoseStudioV1.1.safetensors", "", "auto"
-        elif q_rec == "turbo":
-            steps, cfg_v, samp, sched = 8, 1.0, "euler", "simple"
-            l1 = "Qwen-Image-2.1-NSFW-Image-Edit.safetensors" if is_edit else ""
-            l2, res_s = "chatrlabs-omni-turbo-8step-fp32.safetensors", ("auto" if is_edit else "1152x1728")
-        else:
-            steps, cfg_v, samp, sched = (30 if is_edit else 50), 2.5, "er_sde", "beta"
-            l1 = "Qwen-Image-2.1-NSFW-Image-Edit.safetensors" if is_edit else "chatrlabs-omni-lora-v0.1-bf16.safetensors"
-            l2, res_s = "", ("auto" if is_edit else "1152x1728")
-        payload.update({
-            "mode": "qwen_image",
-            "image_engine": "qwen21",
-            "qwen_sub_mode": sub_m,
-            "qwen_base_model": "chatr",
-            "qwen_lora_1": l1,
-            "qwen_lora_1_strength": 1.0,
-            "qwen_lora_2": l2,
-            "qwen_lora_2_strength": 1.0,
-            "sampler_name": samp,
-            "scheduler": sched,
-            "cfg": cfg_v,
-            "steps": steps,
-            "resolution": res_s,
-            "qwen_char_b64": photo_b64,
-            "qwen_pose_file": pose_file,
-            "qwen_auto_clay_pose": True,
-        })
-        title_tag = f"Qwen-Image-2.1 BF16 ({'3D控姿·' + pose_label if is_pose else ('保脸改图' if is_edit else f'{steps}步文生图')})"
     else:
         payload.update({
             "mode": "fl2va" if photo_b64 else "t2va",
@@ -940,18 +1080,18 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
 
     if data == "menu:main":
         txt, kb = build_main_menu(chat_id, cfg)
-        api.edit_text(chat_id, msg_id, txt, kb)
+        api.edit_text(chat_id, msg_id, txt, kb, parse_mode="HTML")
         return
 
     if data == "menu:boot":
         txt, kb = build_boot_model_menu()
-        api.edit_text(chat_id, msg_id, txt, kb)
+        api.edit_text(chat_id, msg_id, txt, kb, parse_mode="HTML")
         return
 
     if data.startswith("bootm:"):
         mkey = data.split(":", 1)[1]
         txt, kb = build_boot_gpu_menu(mkey)
-        api.edit_text(chat_id, msg_id, txt, kb)
+        api.edit_text(chat_id, msg_id, txt, kb, parse_mode="HTML")
         return
 
     if data.startswith("bootg:"):
@@ -981,13 +1121,23 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
                 timeout=20,
             )
             if not res.get("ok"):
-                api.edit_text(chat_id, msg_id, f"❌ 启动部署失败：{res.get('message') or res.get('error') or '未知错误'}", {"inline_keyboard": [[{"text": "🎛️ 主菜单", "callback_data": "menu:main"}]]})
+                api.edit_text(
+                    chat_id,
+                    msg_id,
+                    f"<b>❌ 启动部署失败</b>\n<blockquote><code>{_he(res.get('message') or res.get('error') or '未知错误')}</code></blockquote>",
+                    {"inline_keyboard": [[{"text": "🎛️ 主菜单", "callback_data": "menu:main"}]]},
+                    parse_mode="HTML",
+                )
                 return
             api.edit_text(
                 chat_id,
                 msg_id,
-                f"🚀 已启动部署：{m[1]} ({gpu}{' · 蹲守抢卡' if retry_b else ''})\n正在实时追踪进度，就绪后立刻通知您...",
-                {"inline_keyboard": [[{"text": "🛑 停止部署/抢卡", "callback_data": "act:stop_deploy"}]]},
+                f"<b>🚀 已启动部署</b>\n\n"
+                f"<blockquote>🧩 模型　<code>{_he(m[1])}</code>\n"
+                f"🎮 算力　<code>{_he(gpu)}{' · 蹲守抢卡' if retry_b else ''}</code></blockquote>\n\n"
+                "<i>正在实时追踪进度，就绪后立刻推送完整硬件状态</i>",
+                {"inline_keyboard": [[{"text": "🛑 停止部署 / 抢卡", "callback_data": "act:stop_deploy"}]]},
+                parse_mode="HTML",
             )
             threading.Thread(target=_track_deploy_and_notify, args=(api, cfg, chat_id, msg_id, m[1], gpu, retry_b), daemon=True).start()
         return
@@ -996,7 +1146,7 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
         new_m = data.split(":", 1)[1]
         USER_MODES[chat_id] = new_m
         txt, kb = build_main_menu(chat_id, cfg)
-        api.edit_text(chat_id, msg_id, txt, kb)
+        api.edit_text(chat_id, msg_id, txt, kb, parse_mode="HTML")
         return
 
     if data == "act:status":
@@ -1005,7 +1155,13 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
             chat_id,
             msg_id,
             st_txt,
-            {"inline_keyboard": [[{"text": "🔄 刷新状态", "callback_data": "act:status"}, {"text": "⏻ 一键关机", "callback_data": "act:stop_all"}], [{"text": "🎛️ 返回主菜单", "callback_data": "menu:main"}]]},
+            {
+                "inline_keyboard": [
+                    [{"text": "🔄 刷新监控", "callback_data": "act:status"}, {"text": "🚀 开机 / 切模型", "callback_data": "menu:boot"}],
+                    [{"text": "🎛️ 主菜单", "callback_data": "menu:main"}, {"text": "⏻ 一键关机", "callback_data": "act:stop_all"}],
+                ]
+            },
+            parse_mode="HTML",
         )
         return
 
@@ -1029,13 +1185,7 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
         cur_p = bool(cfg.get("push_finished_media", True))
         new_cfg = save_config({"push_finished_media": not cur_p})
         txt, kb = build_main_menu(chat_id, new_cfg)
-        api.edit_text(chat_id, msg_id, txt, kb)
-        return
-
-    if data == "act:toggle_qwen_recipe":
-        USER_QWEN_RECIPE[chat_id] = "turbo" if USER_QWEN_RECIPE.get(chat_id, "author") == "author" else "author"
-        txt, kb = build_main_menu(chat_id, cfg)
-        api.edit_text(chat_id, msg_id, txt, kb)
+        api.edit_text(chat_id, msg_id, txt, kb, parse_mode="HTML")
         return
 
     if data == "act:recent":
@@ -1056,7 +1206,7 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
     if data == "act:regen":
         eff = _resolve_effective_mode(chat_id, panel_url)
         if eff == "chat":
-            eff = "qwen_image"
+            eff = "h3_image"
         p_txt = USER_LAST_PROMPT.get(chat_id, "")
         ph_b64 = USER_LAST_PHOTO.get(chat_id, "")
         threading.Thread(target=_dispatch_generation, args=(api, cfg, chat_id, eff, p_txt, ph_b64), daemon=True).start()
@@ -1069,18 +1219,6 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
             api.upload_file("sendDocument", {"chat_id": chat_id, "caption": f"📥 无损原文件：{fp.name} ({fp.stat().st_size/(1024*1024):.1f} MB)"}, {"document": (fp, fp.name)})
         else:
             api.send_text(chat_id, f"⚠️ 未找到文件：{fn}")
-        return
-
-    if data.startswith("act:pose_from:"):
-        fn = data[len("act:pose_from:"):]
-        b64 = _load_b64_from_output_file(fn)
-        if not b64:
-            api.send_text(chat_id, f"⚠️ 无法读取原图：{fn}")
-            return
-        USER_LAST_PHOTO[chat_id] = b64
-        USER_MODES[chat_id] = "qwen_pose"
-        txt, kb = build_pose_picker_menu()
-        api.send_text(chat_id, txt, kb)
         return
 
     if data.startswith("act:vid_from:"):
@@ -1101,25 +1239,6 @@ def handle_callback(api: TgApiClient, cfg: Dict[str, Any], cb: Dict[str, Any]):
             api.send_text(chat_id, f"✨ 已提交 ReCaVSR 2K 流式超分：{fn}\n完成后将通过 2GB 本地通道自动原画推送给您！")
         else:
             api.send_text(chat_id, f"❌ 启动超分失败：{res.get('error', '请确认实例在线')}")
-        return
-
-    if data.startswith("qpose:"):
-        pick_k = data.split(":", 1)[1]
-        picks = _load_pose_picks()
-        if not picks:
-            api.send_text(chat_id, "⚠️ 本地未找到 3D 姿势库。")
-            return
-        chosen = random.choice(picks) if pick_k == "rand" else picks[min(len(picks) - 1, max(0, int(pick_k)))]
-        char_b64 = USER_LAST_PHOTO.get(chat_id, "")
-        if not char_b64:
-            api.send_text(chat_id, "⚠️ 请先发送一张角色原图，再选择 3D 姿势。")
-            return
-        p_txt = USER_LAST_PROMPT.get(chat_id, "")
-        threading.Thread(
-            target=_dispatch_generation,
-            args=(api, cfg, chat_id, "qwen_pose", p_txt, char_b64, chosen["file"], chosen["label"]),
-            daemon=True,
-        ).start()
         return
 
 
@@ -1146,7 +1265,7 @@ def handle_message(api: TgApiClient, cfg: Dict[str, Any], msg: Dict[str, Any]):
             _log(f"🔐 安全绑定白名单成功：user_id={user_id} (@{uname}), chat_id={chat_id}")
             api.send_text(chat_id, f"🔐 安全绑定成功！已将您的 Telegram ID (`{user_id}`) 设为唯一授权白名单，其他陌生人消息将全部静默忽略。")
             txt, kb = build_main_menu(chat_id, cfg)
-            api.send_text(chat_id, txt, kb)
+            api.send_text(chat_id, txt, kb, parse_mode="HTML")
             return
         # 严格静默丢弃未授权用户，零泄露
         return
@@ -1158,14 +1277,48 @@ def handle_message(api: TgApiClient, cfg: Dict[str, Any], msg: Dict[str, Any]):
     photos = msg.get("photo") or []
     doc = msg.get("document") or {}
 
-    if text.startswith(("/start", "/menu", "菜单")):
+    cmd = text.split()[0].split("@")[0].lower() if text else ""
+    if cmd in ("/start", "/menu", "菜单"):
         txt, kb = build_main_menu(chat_id, cfg)
-        api.send_text(chat_id, txt, kb)
+        api.send_text(chat_id, txt, kb, parse_mode="HTML")
         return
-    if text.startswith("/status"):
-        api.send_text(chat_id, format_status_text(cfg["panel_url"]))
+    if cmd == "/status":
+        api.send_text(
+            chat_id,
+            format_status_text(cfg["panel_url"]),
+            {
+                "inline_keyboard": [
+                    [{"text": "🔄 刷新监控", "callback_data": "act:status"}, {"text": "🚀 开机 / 切模型", "callback_data": "menu:boot"}],
+                    [{"text": "🎛️ 主菜单", "callback_data": "menu:main"}, {"text": "⏻ 一键关机", "callback_data": "act:stop_all"}],
+                ]
+            },
+            parse_mode="HTML",
+        )
         return
-    if text.startswith("/stop"):
+    if cmd == "/boot":
+        txt, kb = build_boot_model_menu()
+        api.send_text(chat_id, txt, kb, parse_mode="HTML")
+        return
+    if cmd == "/recent":
+        out_dir = get_output_dir()
+        files = sorted(
+            [p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".mp4") and not p.name.startswith(".")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:5]
+        if not files:
+            api.send_text(chat_id, "📂 本地输出目录暂无成品。")
+            return
+        api.send_text(chat_id, f"🕒 正在发送最近 {len(files)} 条成品...")
+        for fp in reversed(files):
+            send_media_file(api, cfg, chat_id, fp, caption=f"🕒 历史成品：{fp.name}", with_actions=True)
+        return
+    if cmd == "/stop_task":
+        panel_api(cfg["panel_url"], "/api/video_cancel", {}, timeout=15)
+        panel_api(cfg["panel_url"], "/api/video_upscale_cancel", {}, timeout=15)
+        api.send_text(chat_id, "🛑 已向云端发送停止当前生成任务指令。")
+        return
+    if cmd == "/stop":
         res = panel_api(cfg["panel_url"], "/api/stop", {"reason": "telegram_slash_stop", "force_interrupt_llm": True}, timeout=30)
         api.send_text(chat_id, str(res.get("message") or "✅ 已发送关机释放指令"))
         return
@@ -1187,16 +1340,11 @@ def handle_message(api: TgApiClient, cfg: Dict[str, Any], msg: Dict[str, Any]):
         USER_LAST_PHOTO[chat_id] = photo_b64
         if text:
             USER_LAST_PROMPT[chat_id] = text
-        if eff_mode == "qwen_pose":
-            txt, kb = build_pose_picker_menu()
-            api.send_text(chat_id, txt, kb)
-            return
-        if not text and eff_mode in ("h3_image", "qwen_image"):
-            # 用户只发了图没配字：弹出快捷选择（3D换姿势 / 变视频 / 看图反推）
+        if not text and eff_mode == "h3_image":
             kb = {
                 "inline_keyboard": [
-                    [{"text": "🕺 用 Qwen2.1 换 3D 姿势", "callback_data": "mode:qwen_pose_pick"}, {"text": "🎬 拿这张图生 H3 视频", "callback_data": "act:vid_last_photo"}],
-                    [{"text": "🧠 让 GLM-5.3 看图反推词", "callback_data": "act:vision_last_photo"}, {"text": "🎛️ 主菜单", "callback_data": "menu:main"}],
+                    [{"text": "🎬 拿这张图生 H3 视频", "callback_data": "act:vid_last_photo"}, {"text": "🧠 看图反推词", "callback_data": "act:vision_last_photo"}],
+                    [{"text": "🎛️ 主菜单", "callback_data": "menu:main"}],
                 ]
             }
             api.send_text(chat_id, "🖼️ 已收到您的图片！请点下方快捷动作，或者直接回复文字说明改图/换装要求：", kb)
@@ -1208,12 +1356,59 @@ def handle_message(api: TgApiClient, cfg: Dict[str, Any], msg: Dict[str, Any]):
     threading.Thread(target=_dispatch_generation, args=(api, cfg, chat_id, eff_mode, text, photo_b64), daemon=True).start()
 
 
+def _probe_remote_tunnel_ready(tunnel_url: str, api_key: str = "") -> Tuple[bool, str]:
+    """探测跨端（如 Mac）刚部署好的云端隧道是否真正就绪，并返回模型 ID"""
+    base = str(tunnel_url or "").strip().rstrip("/")
+    if not base.startswith("http"):
+        return False, ""
+    headers = {"User-Agent": "EasyColab-TG-Watcher/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    health_ok = False
+    try:
+        req_h = urllib.request.Request(f"{base}/health", headers=headers)
+        with urllib.request.urlopen(req_h, timeout=5) as r:
+            body = r.read().decode("utf-8", errors="ignore").lower()
+            if r.status == 200 and "loading" not in body:
+                health_ok = True
+    except urllib.error.HTTPError as e:
+        # llama-server 加载权重期间 /health 返回 503，明确未就绪
+        if e.code == 503:
+            return False, ""
+    except Exception:
+        pass
+
+    try:
+        req_m = urllib.request.Request(f"{base}/v1/models", headers=headers)
+        with urllib.request.urlopen(req_m, timeout=5) as r:
+            if r.status == 200:
+                raw = r.read().decode("utf-8", errors="ignore")
+                model_id = ""
+                try:
+                    obj = json.loads(raw)
+                    data = obj.get("data") if isinstance(obj, dict) else None
+                    if isinstance(data, list) and data and isinstance(data[0], dict):
+                        model_id = str(data[0].get("id") or "").strip()
+                except Exception:
+                    pass
+                return True, model_id
+    except Exception:
+        pass
+
+    return (True, "") if health_ok else (False, "")
+
+
 def _proactive_watcher_loop():
-    """后台守护：监听新生成的成品（含网页端触发的任务）和抢卡/关机状态，主动推送至 TG"""
+    """后台守护：监听新生成的成品（含网页端触发的任务）和抢卡/跨端开机/关机状态，主动推送至 TG"""
     out_dir = get_output_dir()
     known_files = {p.name for p in out_dir.iterdir() if p.is_file()} if out_dir.is_dir() else set()
     last_sess_online: Optional[bool] = None
     last_deploy_running: Optional[bool] = None
+    last_live_tunnel: Optional[str] = None
+    ext_boot_pending = False
+    ext_boot_ts = 0.0
+    last_probe_ts = 0.0
 
     while True:
         time.sleep(5)
@@ -1250,20 +1445,128 @@ def _proactive_watcher_loop():
                         _log(f"📤 检测到新成品落盘，自动推送至 TG: {fn}")
                         send_media_file(api, cfg, chat_id, p, caption=f"✨ 新成品已生成并同步（{p.stat().st_size/(1024*1024):.1f} MB）\n📄 {fn}", with_actions=True)
 
-        # 2. 监听实例上线/下线/部署完成通知
+        # 2. 监听实例上线/下线/部署完成通知（同时支持本机与 Mac 等跨端开机自动感知）
         if cfg.get("push_deploy_alerts", True):
-            st = panel_api(cfg["panel_url"], "/api/status", timeout=10)
+            st = panel_api(cfg["panel_url"], "/api/status", timeout=15)
             if isinstance(st, dict) and "sessions" in st:
-                is_on = bool(st.get("sessions"))
+                sessions = st.get("sessions") or []
+                is_on = bool(sessions)
                 dep_run = bool((st.get("deploy_state") or {}).get("running"))
                 dep_rc = (st.get("deploy_state") or {}).get("exit_code")
                 active_m = (st.get("endpoint_cfg") or {}).get("model_folder") or ""
+                metrics = st.get("metrics") if isinstance(st.get("metrics"), dict) else {}
+                live_tunnel = str(metrics.get("tunnel_url") or "").strip()
+                live_api_key = str(metrics.get("api_key") or (st.get("endpoint_cfg") or {}).get("api_key") or "").strip()
+                llama_running = bool(metrics.get("llama_running"))
+
+                if last_sess_online is None:
+                    # 守护冷启动时仅记录初始基线，避免重启容器误推通知
+                    last_sess_online = is_on
+                    last_deploy_running = dep_run
+                    last_live_tunnel = live_tunnel if live_tunnel else ("" if not is_on else None)
+                    continue
+
+                if dep_run:
+                    ext_boot_pending = False
+
+                # 2a. 下线释放提醒
                 if last_sess_online is True and not is_on:
                     cu_b = (st.get("cu_info") or {}).get("paid_balance")
-                    bal_s = f"，剩余 {float(cu_b):.2f} CU" if cu_b is not None else ""
-                    api.send_text(chat_id, f"💤 Colab GPU 实例已释放下线（扣费已归零 0.00 CU/h{bal_s}）。")
+                    bal_line = f"\n💎 算力余额　<code>{float(cu_b):.2f} CU</code>" if cu_b is not None else ""
+                    api.send_text(
+                        chat_id,
+                        f"<b>💤 GPU 实例已释放下线</b>\n\n"
+                        f"<blockquote>⚡ 扣费速率　<code>0.00 CU/h</code>{bal_line}</blockquote>",
+                        {"inline_keyboard": [[{"text": "🚀 重新开机", "callback_data": "menu:boot"}, {"text": "🎛️ 主菜单", "callback_data": "menu:main"}]]},
+                        parse_mode="HTML",
+                    )
+                    ext_boot_pending = False
+                    last_live_tunnel = ""
+
+                # 2b. 本端（Unraid / TG）发起的部署完成
                 if last_deploy_running is True and not dep_run and dep_rc == 0:
-                    api.send_text(chat_id, f"🎉 部署/抢卡完成！云端模型【{active_m or 'GPU 实例'}】已在线就绪，可直接在 TG 或网页控制台使用！")
+                    st_hw, _ = _fetch_status_safe(cfg["panel_url"], force=True)
+                    card_html = _build_ready_card_html(
+                        "🎉 部署完成 · 实例已就绪",
+                        active_m or "GPU 实例",
+                        st_hw if isinstance(st_hw, dict) and "sessions" in st_hw else st,
+                        footer="网页控制台与本 TG 机器人均可立即使用",
+                    )
+                    api.send_text(
+                        chat_id,
+                        card_html,
+                        {
+                            "inline_keyboard": [
+                                [{"text": "📊 实时监控", "callback_data": "act:status"}, {"text": "🎛️ 主菜单", "callback_data": "menu:main"}],
+                                [{"text": "🚀 切模型", "callback_data": "menu:boot"}, {"text": "⏻ 一键关机", "callback_data": "act:stop_all"}],
+                            ]
+                        },
+                        parse_mode="HTML",
+                    )
+                    ext_boot_pending = False
+                    if live_tunnel:
+                        last_live_tunnel = live_tunnel
+
+                # 2c. 跨端（如 Mac）抢卡成功 -> 实例刚上线提醒
+                if last_sess_online is False and is_on and not dep_run:
+                    sess_desc = ", ".join(
+                        f"{s.get('name', 'gpu')} ({s.get('gpu') or s.get('hardware') or 'GPU'})"
+                        for s in sessions
+                    )
+                    _log(f"🚀 检测到跨端抢卡成功上线: {sess_desc}")
+                    api.send_text(
+                        chat_id,
+                        "<b>🚀 跨端抢卡成功 · 实例已上线</b>\n\n"
+                        f"<blockquote>🖥 实例　<code>{_he(sess_desc)}</code>\n"
+                        "⏳ 阶段　正在拉取并加载模型权重</blockquote>\n\n"
+                        "<i>全部就绪后将第一时间推送完整硬件状态</i>",
+                        {"inline_keyboard": [[{"text": "📊 查看监控", "callback_data": "act:status"}, {"text": "⏻ 一键关机", "callback_data": "act:stop_all"}]]},
+                        parse_mode="HTML",
+                    )
+                    ext_boot_pending = True
+                    ext_boot_ts = time.time()
+                    last_probe_ts = 0.0
+
+                # 2d. 跨端开机/切换模型真正就绪提醒（通过云端实时 tunnel + /v1/models 实测放行）
+                if is_on and not dep_run:
+                    if last_live_tunnel is None and live_tunnel and not ext_boot_pending:
+                        # 容器重启时实例本已在线：静默记录基线隧道，不误报
+                        last_live_tunnel = live_tunnel
+                    else:
+                        new_tunnel_ready_cand = bool(
+                            live_tunnel
+                            and llama_running
+                            and (ext_boot_pending or (last_live_tunnel is not None and live_tunnel != last_live_tunnel))
+                        )
+                        if new_tunnel_ready_cand and (time.time() - last_probe_ts >= 8.0):
+                            last_probe_ts = time.time()
+                            ok_ready, model_id = _probe_remote_tunnel_ready(live_tunnel, live_api_key)
+                            if ok_ready:
+                                title = "🎉 跨端开机已就绪" if ext_boot_pending else "🔄 跨端切模型已就绪"
+                                disp_m = model_id or active_m or "云端推理服务"
+                                elap_s = (time.time() - ext_boot_ts) if (ext_boot_pending and ext_boot_ts > 0) else 0.0
+                                card_html = _build_ready_card_html(
+                                    title,
+                                    disp_m,
+                                    st,
+                                    elap_sec=elap_s,
+                                    footer="Mac 网页控制台与本 TG 机器人均可立即使用",
+                                )
+                                _log(f"🎉 跨端模型已就绪，推送 TG: {disp_m} ({live_tunnel})")
+                                api.send_text(
+                                    chat_id,
+                                    card_html,
+                                    {
+                                        "inline_keyboard": [
+                                            [{"text": "📊 实时监控", "callback_data": "act:status"}, {"text": "🎛️ 主菜单", "callback_data": "menu:main"}],
+                                            [{"text": "🚀 切模型", "callback_data": "menu:boot"}, {"text": "⏻ 一键关机", "callback_data": "act:stop_all"}],
+                                        ]
+                                    },
+                                    parse_mode="HTML",
+                                )
+                                ext_boot_pending = False
+                                last_live_tunnel = live_tunnel
+
                 last_sess_online = is_on
                 last_deploy_running = dep_run
 
@@ -1301,6 +1604,23 @@ def main():
             bot_username = str((me.get("result") or {}).get("username") or "")
             active_token = token
             active_base = api_base
+            try:
+                bot_cmds = [
+                    {"command": "menu", "description": "🎛️ 打开中控台主菜单"},
+                    {"command": "status", "description": "📊 节点实时监控 (GPU/CPU/内存/SSD)"},
+                    {"command": "boot", "description": "🚀 一键开机 / 切换云端模型"},
+                    {"command": "recent", "description": "🕒 发送最近 5 条成品"},
+                    {"command": "stop_task", "description": "🛑 停止当前生图 / 生视频任务"},
+                    {"command": "stop", "description": "⏻ 一键释放并关闭 GPU 实例"},
+                ]
+                r_cmd = api.call("setMyCommands", {"commands": bot_cmds}, timeout=15)
+                r_btn = api.call("setChatMenuButton", {"menu_button": {"type": "commands"}}, timeout=15)
+                if cfg.get("default_chat_id"):
+                    api.call("setChatMenuButton", {"chat_id": int(cfg["default_chat_id"]), "menu_button": {"type": "commands"}}, timeout=15)
+                if r_cmd.get("ok") and r_btn.get("ok"):
+                    _log("📋 已注册左下角 Telegram 原生 Menu 快捷命令菜单 (6 项)")
+            except Exception as e_cmd:
+                _log(f"⚠️ 注册左下角菜单失败: {e_cmd}")
             _log(f"✅ 已上线：@{bot_username} -> {api_base} ({'本地2GB直连' if api.is_lan else '官方API'})")
             write_status({"running": True, "online": True, "enabled": True, "bot_username": bot_username, "api_base": api_base, "last_error": ""})
 
@@ -1325,12 +1645,7 @@ def main():
                     cb_user = int((cb.get("from") or {}).get("id") or 0)
                     if cb_user not in set(cfg.get("allowed_user_ids") or []):
                         continue
-                    if cb_data == "mode:qwen_pose_pick":
-                        api.answer_callback(str(cb.get("id") or ""))
-                        USER_MODES[cb_chat] = "qwen_pose"
-                        t_p, k_p = build_pose_picker_menu()
-                        api.send_text(cb_chat, t_p, k_p)
-                    elif cb_data == "act:vid_last_photo":
+                    if cb_data == "act:vid_last_photo":
                         api.answer_callback(str(cb.get("id") or ""))
                         ph = USER_LAST_PHOTO.get(cb_chat, "")
                         if ph:

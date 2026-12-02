@@ -403,6 +403,87 @@ def _check_rclone_drive_has_model(remote_folder: str) -> int:
         return 0
 
 
+def _rclone_has_custom_client_id(rc_conf: str) -> bool:
+    """检查 rclone 配置是否使用用户独享自建 client_id（vs rclone 公共共享 client_id）"""
+    try:
+        with open(rc_conf, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                s = ln.strip()
+                if s.lower().startswith("client_id") and "=" in s:
+                    if len(s.split("=", 1)[1].strip()) > 12:
+                        return True
+    except Exception:
+        pass
+    return False
+
+
+def _kill_old_inference_servers():
+    """在切模型拉取前先终止旧推理服务，立刻释放 VRAM、系统内存与 /dev/shm 中被进程占用的文件句柄"""
+    subprocess.run(
+        "pkill -9 -f '[l]lama-server|minimax_server\\.py|minimax_t4_server\\.py|longcat_avatar_server\\.py|"
+        "minimax_image_server\\.py|qwen_image_server\\.py|project-maya/serve/server\\.py|build/maya|"
+        "maya-vision|/content/app\\.py' || true; fuser -k -9 30000/tcp 2>/dev/null || true",
+        shell=True,
+    )
+    time.sleep(1.0)
+
+
+def _run_rclone_with_watchdog(
+    cmd: List[str],
+    remote_folder: str,
+    stall_timeout_sec: float = 40.0,
+) -> Tuple[int, bool]:
+    """执行 rclone copy，实时输出进度与限流错误，若连续 stall_timeout_sec 零进展则自动中止返回 (rc, stalled)"""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    state_w: Dict[str, Any] = {"done_b": -1.0, "last_prog_ts": time.time(), "stop": False, "stalled": False}
+
+    def _watchdog():
+        while not state_w["stop"] and proc.poll() is None:
+            time.sleep(2.0)
+            if state_w["stop"] or proc.poll() is not None:
+                break
+            if (time.time() - state_w["last_prog_ts"]) >= stall_timeout_sec:
+                state_w["stalled"] = True
+                try:
+                    proc.terminate()
+                    time.sleep(1.5)
+                    if proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+                break
+
+    __import__("threading").Thread(target=_watchdog, daemon=True).start()
+    last_warn_ts = 0.0
+    try:
+        for raw_line in proc.stdout:
+            ln = raw_line.strip()
+            m = re.search(r"([\d.]+\s*[KMGT]?i?B)\s*/\s*([\d.]+\s*[KMGT]?i?B),\s*(\d+)%,\s*([\d.]+\s*[KMGT]?i?B/s)", ln)
+            if m:
+                done_s, tot_s, pct_s, spd_s = m.group(1), m.group(2), m.group(3), m.group(4)
+                cur_b = _parse_rclone_size_bytes(done_s)
+                if state_w["done_b"] < 0 or (cur_b - state_w["done_b"]) >= 1.5 * 1024 * 1024:
+                    state_w["done_b"] = cur_b
+                    state_w["last_prog_ts"] = time.time()
+                log(f"  [云盘极速预热] {remote_folder}: {pct_s}% ({done_s}/{tot_s}, {spd_s})")
+            elif any(k in ln.lower() for k in ("403", "ratelimit", "pacer", "error", "quota", "failed to copy")):
+                now_w = time.time()
+                if now_w - last_warn_ts >= 10.0:
+                    last_warn_ts = now_w
+                    log(f"  ⚠️ [rclone 云盘告警] {ln[:180]}")
+    finally:
+        state_w["stop"] = True
+        rc = proc.wait()
+    return rc, bool(state_w["stalled"])
+
+
 def _pull_from_rclone_drive_if_exists(
     remote_folder: str,
     local_dir: str,
@@ -463,42 +544,672 @@ def _pull_from_rclone_drive_if_exists(
         log(f"⚡ 检测到本地高速盘 ({local_dir}) 已完整校验 {len(remote_weights)} 个核心权重及配套文件，0 秒直接复用！")
         return True
 
-    # 自适应 32 路甜点并发：多分片大模型 (8×4) 避免 16×16=256 路随机写触发 Colab 脏页刷盘卡顿与 Drive 软限流；单/少大文件模型 (4×8) 拉满单文件吞吐
-    if len(remote_weights) >= 6:
-        rc_transfers, rc_streams, rc_cutoff = "8", "4", "128M"
+    has_custom_cid = _rclone_has_custom_client_id(rc_conf)
+    on_shm = os.path.abspath(local_dir).startswith("/dev/shm/")
+    if has_custom_cid:
+        rc_transfers, rc_streams, rc_buf = ("16", "16", "64M") if on_shm else ("8", "4", "32M")
+        pacer_sleep = "10ms"
+        cid_hint = "独享 OAuth"
     else:
-        rc_transfers, rc_streams, rc_cutoff = "4", "8", "64M"
-    log(f"☁️ 正在从您的 Google Drive ({remote_src}) {rc_transfers}×{rc_streams} 并发高速拉取 {len(remote_weights)} 个权重文件 (共 {len(remote_entries)} 个文件) 至本地 ({local_dir})...")
+        # 公共共享 client_id 下严禁 16×16 并发轰炸，避免触发 Google Drive 全局 403 rateLimitExceeded 死锁
+        rc_transfers, rc_streams, rc_buf = ("6", "4", "32M") if on_shm else ("4", "4", "32M")
+        pacer_sleep = "15ms"
+        cid_hint = "公共 OAuth 温和并发"
+    rc_cutoff = "64M"
+    log(f"☁️ 正在从您的 Google Drive ({remote_src}) {rc_transfers}×{rc_streams} ({cid_hint}) 拉取 {len(remote_weights)} 个权重文件 (共 {len(remote_entries)} 个文件) 至本地 ({local_dir})...")
     cmd_fg = [
         "rclone", "copy", remote_src, local_dir,
         "--config", rc_conf,
         "--transfers", rc_transfers,
         "--multi-thread-streams", rc_streams,
         "--multi-thread-cutoff", rc_cutoff,
-        "--buffer-size", "32M",
+        "--buffer-size", rc_buf,
         "--drive-chunk-size", "128M",
+        "--drive-pacer-min-sleep", pacer_sleep,
+        "--timeout", "30s",
+        "--contimeout", "15s",
         "--size-only",
         "--stats", "2s",
         "--stats-one-line",
         "-v",
     ] + filter_args
-    proc = subprocess.Popen(
-        cmd_fg,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdout is not None
-    for raw_line in proc.stdout:
-        ln = raw_line.strip()
-        m = re.search(r"([\d.]+\s*[KMGT]?i?B)\s*/\s*([\d.]+\s*[KMGT]?i?B),\s*(\d+)%,\s*([\d.]+\s*[KMGT]?i?B/s)", ln)
-        if m:
-            done_s, tot_s, pct_s, spd_s = m.group(1), m.group(2), m.group(3), m.group(4)
-            log(f"  [云盘极速预热] {remote_folder}: {pct_s}% ({done_s}/{tot_s}, {spd_s})")
-    proc.wait()
-    if proc.returncode == 0:
+    rc_code, was_stalled = _run_rclone_with_watchdog(cmd_fg, remote_folder, stall_timeout_sec=40.0)
+    if rc_code == 0:
         log(f"  [云盘极速预热] {remote_folder}: 100% (云盘预热完成, 已就绪)")
+        return True
+    if was_stalled:
+        log(f"  ⚠️ [云盘防卡死] {remote_folder} 连续 40s 零进展（可能触发公共 client_id 限流或单路阻塞），自动降级 2×2 温和并发断点续传...")
+        cmd_retry = [
+            "rclone", "copy", remote_src, local_dir,
+            "--config", rc_conf,
+            "--transfers", "2",
+            "--multi-thread-streams", "2",
+            "--multi-thread-cutoff", "64M",
+            "--buffer-size", "16M",
+            "--drive-chunk-size", "128M",
+            "--drive-pacer-min-sleep", "50ms",
+            "--timeout", "30s",
+            "--contimeout", "15s",
+            "--size-only",
+            "--stats", "2s",
+            "--stats-one-line",
+            "-v",
+        ] + filter_args
+        rc2, stalled2 = _run_rclone_with_watchdog(cmd_retry, remote_folder, stall_timeout_sec=45.0)
+        if rc2 == 0:
+            log(f"  [云盘极速预热] {remote_folder}: 100% (云盘降级续传完成, 已就绪)")
+            return True
+        if stalled2:
+            log(f"  ⚠️ [云盘持续限流] 云盘二次仍停滞，剩余未拉完文件将自动切换 HuggingFace 16 线程直连补齐（已拉完部分直接复用）！")
+    return False
+
+
+def _prepare_shm_fast_dir(
+    folder_name: str,
+    need_bytes: int,
+    reserve_bytes: int = 8 * (1024 ** 3),
+    evict_servers: bool = True,
+) -> Optional[str]:
+    """若 /dev/shm 内存盘容量足以容纳该模型，先在 176G G4 上自动扩容至 150G，再停旧服务并清理旧缓存返回 /dev/shm/local_models/<folder_name>（实测 4~6 GiB/s 写入）"""
+    if not os.path.isdir("/dev/shm"):
+        return None
+    try:
+        _try_expand_shm_for_minimax(150)
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage("/dev/shm")
+    except Exception:
+        return None
+    if du.total < need_bytes + reserve_bytes:
+        return None
+    shm_root = "/dev/shm/local_models"
+    shm_dir = os.path.join(shm_root, folder_name)
+    os.makedirs(shm_root, exist_ok=True)
+    if du.free < need_bytes + reserve_bytes:
+        if evict_servers:
+            _kill_old_inference_servers()
+        for other in sorted(os.listdir(shm_root)):
+            if other == folder_name:
+                continue
+            op = os.path.join(shm_root, other)
+            try:
+                if os.path.islink(op) or os.path.isfile(op):
+                    os.unlink(op)
+                elif os.path.isdir(op):
+                    shutil.rmtree(op, ignore_errors=True)
+            except Exception:
+                pass
+        try:
+            du = shutil.disk_usage("/dev/shm")
+        except Exception:
+            return None
+        if du.free < need_bytes + max(4 * (1024 ** 3), reserve_bytes // 2):
+            return None
+    os.makedirs(shm_dir, exist_ok=True)
+    return shm_dir
+
+
+def _parse_rclone_size_bytes(sz_str: str) -> float:
+    m = re.match(r"([\d.]+)\s*([KMGT]?i?B)", sz_str.strip(), re.IGNORECASE)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    u = m.group(2).lower()
+    mult = {
+        "b": 1.0,
+        "kb": 1e3, "kib": 1024.0,
+        "mb": 1e6, "mib": 1024.0 ** 2,
+        "gb": 1e9, "gib": 1024.0 ** 3,
+        "tb": 1e12, "tib": 1024.0 ** 4,
+    }.get(u, 1.0)
+    return val * mult
+
+
+def _get_host_mem_gb() -> Tuple[float, float]:
+    """返回 (MemTotal_GiB, MemAvailable_GiB)"""
+    tot_kb = 0.0
+    avail_kb = 0.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("MemTotal:"):
+                    tot_kb = float(ln.split()[1])
+                elif ln.startswith("MemAvailable:"):
+                    avail_kb = float(ln.split()[1])
+    except Exception:
+        pass
+    return (tot_kb / (1024.0 * 1024.0), avail_kb / (1024.0 * 1024.0))
+
+
+def _try_expand_shm_for_minimax(target_gb: int = 150) -> int:
+    """在 176GB 大内存 G4 实例上自动将 /dev/shm 从默认 87G 扩容至 150G，使 135GB MiniMax-H3 全程走 5 GiB/s 内存盘！"""
+    if not os.path.isdir("/dev/shm"):
+        return 0
+    try:
+        du = shutil.disk_usage("/dev/shm")
+    except Exception:
+        return 0
+    tot_ram_gb, _ = _get_host_mem_gb()
+    target_bytes = int(target_gb) * (1024 ** 3)
+    if tot_ram_gb >= 160.0 and du.total < target_bytes - 4 * (1024 ** 3):
+        try:
+            r = subprocess.run(
+                ["mount", "-o", f"remount,size={int(target_gb)}G", "/dev/shm"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if r.returncode == 0:
+                du = shutil.disk_usage("/dev/shm")
+                log(f"🚀 [内存盘扩容成功] /dev/shm 已从默认 87G 扩展至 {du.total/(1024**3):.0f} GiB（宿主机物理内存 {tot_ram_gb:.0f} GiB）！")
+        except Exception:
+            pass
+    return int(du.total)
+
+
+def _pull_minimax_dual_disk_if_possible(
+    storage_folder: str,
+    target_dir: str,
+    active_tr_rel: str,
+    base_excludes: List[str],
+) -> bool:
+    """MiniMax-H3 (135 GB) 内存盘极速预热：
+    - 176GB 大内存 G4：自动扩容 /dev/shm 至 150G，62GB transformer + 73GB 共享底座全程双路直写内存盘（4~6 GiB/s，~30秒完成，入显存后自动释放 62GB transformer 占用的内存盘，零 OOM 风险！）
+    - 其他机型：降级为双盘分流（62GB transformer 走 /dev/shm，73GB 共享底座走 /content）
+    """
+    rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
+    if not (os.path.exists(rc_conf) and shutil.which("rclone") and os.path.isdir("/dev/shm")):
+        return False
+
+    shm_total_bytes = _try_expand_shm_for_minimax(150)
+    tot_ram_gb, _ = _get_host_mem_gb()
+
+    # 若 /content 下已存在实体 63GB text_encoder，直接复用零下载（避免重复拉取）
+    nvme_te_dir = os.path.join(target_dir, "FL2VA/text_encoder")
+    has_existing_nvme_base = (
+        os.path.isdir(nvme_te_dir)
+        and not os.path.islink(nvme_te_dir)
+        and len([f for f in os.listdir(nvme_te_dir) if f.endswith(".safetensors")]) >= 14
+    )
+    full_shm_mode = (
+        tot_ram_gb >= 160.0
+        and shm_total_bytes >= 142 * (1024 ** 3)
+        and not has_existing_nvme_base
+    )
+
+    if full_shm_mode:
+        # 清理 /dev/shm 下其他模型残留（保留 MiniMax-H3_base 与 MiniMax-H3_tr 以便热复用）
+        shm_root = "/dev/shm/local_models"
+        os.makedirs(shm_root, exist_ok=True)
+        _kill_old_inference_servers()
+        keep_names = {f"{storage_folder}_tr", f"{storage_folder}_base"}
+        for other in sorted(os.listdir(shm_root)):
+            if other in keep_names:
+                continue
+            op = os.path.join(shm_root, other)
+            try:
+                if os.path.islink(op) or os.path.isfile(op):
+                    os.unlink(op)
+                elif os.path.isdir(op):
+                    shutil.rmtree(op, ignore_errors=True)
+            except Exception:
+                pass
+        shm_tr_parent = os.path.join(shm_root, f"{storage_folder}_tr")
+        shm_base_dir = os.path.join(shm_root, f"{storage_folder}_base")
+        os.makedirs(shm_tr_parent, exist_ok=True)
+        os.makedirs(shm_base_dir, exist_ok=True)
+        # 清理非激活变体的旧 transformer
+        inactive_var = "FL2VA" if active_tr_rel.startswith("Ref2VA") else "Ref2VA"
+        inactive_shm = os.path.join(shm_tr_parent, inactive_var)
+        if os.path.isdir(inactive_shm):
+            shutil.rmtree(inactive_shm, ignore_errors=True)
+        # 校验可用内存盘余量（考虑已有底座与 transformer）
+        try:
+            du_now = shutil.disk_usage("/dev/shm")
+            used_keep = 0
+            for root_k in (shm_tr_parent, shm_base_dir):
+                for dp, _, fns in os.walk(root_k):
+                    for fn in fns:
+                        try:
+                            used_keep += os.path.getsize(os.path.join(dp, fn))
+                        except Exception:
+                            pass
+            if (du_now.free + used_keep) < 138 * (1024 ** 3) and os.path.isdir("/dev/shm/aux_models"):
+                shutil.rmtree("/dev/shm/aux_models", ignore_errors=True)
+                du_now = shutil.disk_usage("/dev/shm")
+            if (du_now.free + used_keep) < 138 * (1024 ** 3):
+                full_shm_mode = False
+        except Exception:
+            full_shm_mode = False
+
+    if not full_shm_mode:
+        # 降级：62 GB transformer 走 /dev/shm，73 GB 共享底座走 /content
+        shm_base_dir = target_dir
+        shm_tr_parent = _prepare_shm_fast_dir(f"{storage_folder}_tr", need_bytes=64 * (1024 ** 3), reserve_bytes=6 * (1024 ** 3))
+        if not shm_tr_parent:
+            return False
+        inactive_var = "FL2VA" if active_tr_rel.startswith("Ref2VA") else "Ref2VA"
+        inactive_shm = os.path.join(shm_tr_parent, inactive_var)
+        if os.path.isdir(inactive_shm):
+            shutil.rmtree(inactive_shm, ignore_errors=True)
+
+    shm_tr_dir = os.path.join(shm_tr_parent, active_tr_rel)
+    os.makedirs(shm_tr_dir, exist_ok=True)
+    nvme_tr_link = os.path.join(target_dir, active_tr_rel)
+    os.makedirs(os.path.dirname(nvme_tr_link), exist_ok=True)
+    # 若 /content 本地目录里已存有完整实体权重，直接走原有 0 秒复用逻辑，不重复拉取
+    if os.path.isdir(nvme_tr_link) and not os.path.islink(nvme_tr_link):
+        existing_sf = [f for f in os.listdir(nvme_tr_link) if f.endswith(".safetensors")]
+        if len(existing_sf) >= 10:
+            return False
+        shutil.rmtree(nvme_tr_link, ignore_errors=True)
+    if os.path.islink(nvme_tr_link):
+        if os.readlink(nvme_tr_link) != shm_tr_dir:
+            os.unlink(nvme_tr_link)
+            os.symlink(shm_tr_dir, nvme_tr_link)
+    elif not os.path.exists(nvme_tr_link):
+        os.symlink(shm_tr_dir, nvme_tr_link)
+
+    if full_shm_mode:
+        # 为共享底座子目录建立透明软链：target_dir/FL2VA/{text_encoder,video_vae,audio_vae,processor} -> /dev/shm/...
+        os.makedirs(os.path.join(target_dir, "FL2VA"), exist_ok=True)
+        for sub_rel in ("FL2VA/text_encoder", "FL2VA/video_vae", "FL2VA/audio_vae", "FL2VA/processor"):
+            shm_sub = os.path.join(shm_base_dir, sub_rel)
+            os.makedirs(shm_sub, exist_ok=True)
+            dst_sub = os.path.join(target_dir, sub_rel)
+            if os.path.isdir(dst_sub) and not os.path.islink(dst_sub):
+                shutil.rmtree(dst_sub, ignore_errors=True)
+            if os.path.islink(dst_sub):
+                if os.readlink(dst_sub) != shm_sub:
+                    os.unlink(dst_sub)
+                    os.symlink(shm_sub, dst_sub)
+            elif not os.path.exists(dst_sub):
+                os.symlink(shm_sub, dst_sub)
+
+    remote_tr = f"gdrive:models/{storage_folder}/{active_tr_rel}"
+    remote_base = f"gdrive:models/{storage_folder}"
+    tr_excludes = list(base_excludes or [])
+    for ex_pat in ("FL2VA/transformer/**", "Ref2VA/transformer/**"):
+        if ex_pat not in tr_excludes:
+            tr_excludes.append(ex_pat)
+
+    has_custom_cid = _rclone_has_custom_client_id(rc_conf)
+    if has_custom_cid:
+        shm_tr, shm_st, shm_buf = "16", "16", "64M"
+        if full_shm_mode:
+            nv_tr, nv_st, nv_buf = "16", "16", "64M"
+        else:
+            nv_tr, nv_st, nv_buf = "8", "4", "32M"
+        pacer_sleep = "10ms"
+    else:
+        shm_tr, shm_st, shm_buf = "4", "4", "32M"
+        nv_tr, nv_st, nv_buf = ("4", "4", "32M") if full_shm_mode else ("4", "2", "16M")
+        pacer_sleep = "15ms"
+
+    base_dest_dir = shm_base_dir if full_shm_mode else target_dir
+    cmd_shm = [
+        "rclone", "copy", remote_tr, shm_tr_dir,
+        "--config", rc_conf,
+        "--transfers", shm_tr, "--multi-thread-streams", shm_st,
+        "--multi-thread-cutoff", "64M", "--buffer-size", shm_buf, "--drive-chunk-size", "128M",
+        "--drive-pacer-min-sleep", pacer_sleep, "--timeout", "30s", "--contimeout", "15s",
+        "--size-only", "--stats", "2s", "--stats-one-line", "-v",
+    ]
+    cmd_nvme = [
+        "rclone", "copy", remote_base, base_dest_dir,
+        "--config", rc_conf,
+        "--transfers", nv_tr, "--multi-thread-streams", nv_st,
+        "--multi-thread-cutoff", "64M", "--buffer-size", nv_buf, "--drive-chunk-size", "128M",
+        "--drive-pacer-min-sleep", pacer_sleep, "--timeout", "30s", "--contimeout", "15s",
+        "--size-only", "--stats", "2s", "--stats-one-line", "-v",
+    ]
+    for exc in tr_excludes:
+        cmd_nvme.extend(["--exclude", exc])
+    cmd_nvme.append("--ignore-case")
+
+    if full_shm_mode:
+        log(f"⚡ [全内存盘 150G 极速预热] {active_tr_rel} (62 GB, {shm_tr}×{shm_st}) ‖ 共享底座 (73 GB, {nv_tr}×{nv_st}) 全程双路直写 /dev/shm 内存盘（告别 330 MiB/s 磁盘瓶颈）！")
+    else:
+        log(f"⚡ [双盘并行极速预热] {active_tr_rel} (62 GB, {shm_tr}×{shm_st}) → /dev/shm 内存盘 ‖ 共享底座 (73 GB, {nv_tr}×{nv_st}) → /content 同步并发拉取！")
+    st_lock = __import__("threading").Lock()
+    st_map: Dict[str, Dict[str, Any]] = {
+        "shm": {"done": 0.0, "tot": 61.7 * (1024 ** 3), "spd": 0.0, "finished": False, "rc": 0, "proc": None},
+        "nvme": {"done": 0.0, "tot": 73.3 * (1024 ** 3), "spd": 0.0, "finished": False, "rc": 0, "proc": None},
+    }
+
+    def _run_stream(key: str, cmd: List[str]):
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        with st_lock:
+            st_map[key]["proc"] = proc
+        assert proc.stdout is not None
+        last_warn = 0.0
+        for raw_ln in proc.stdout:
+            ln = raw_ln.strip()
+            m = re.search(r"([\d.]+\s*[KMGT]?i?B)\s*/\s*([\d.]+\s*[KMGT]?i?B),\s*(\d+)%,\s*([\d.]+\s*[KMGT]?i?B/s)", ln)
+            if m:
+                d_b = _parse_rclone_size_bytes(m.group(1))
+                t_b = _parse_rclone_size_bytes(m.group(2))
+                s_b = _parse_rclone_size_bytes(m.group(4).replace("/s", ""))
+                with st_lock:
+                    st_map[key]["done"] = d_b
+                    if t_b > 0:
+                        st_map[key]["tot"] = t_b
+                    st_map[key]["spd"] = s_b
+            elif any(k in ln.lower() for k in ("403", "ratelimit", "pacer", "error", "quota")):
+                now_w = time.time()
+                if now_w - last_warn >= 12.0:
+                    last_warn = now_w
+                    log(f"  ⚠️ [rclone/{key}] {ln[:170]}")
+        rc = proc.wait()
+        with st_lock:
+            st_map[key]["finished"] = True
+            st_map[key]["rc"] = rc
+            if rc == 0:
+                st_map[key]["done"] = max(st_map[key]["done"], st_map[key]["tot"])
+                st_map[key]["spd"] = 0.0
+
+    th_shm = __import__("threading").Thread(target=_run_stream, args=("shm", cmd_shm), daemon=True)
+    th_nvme = __import__("threading").Thread(target=_run_stream, args=("nvme", cmd_nvme), daemon=True)
+    th_shm.start()
+    th_nvme.start()
+
+    last_tot_done = -1.0
+    last_tot_prog_ts = time.time()
+    while th_shm.is_alive() or th_nvme.is_alive():
+        time.sleep(2.0)
+        with st_lock:
+            tot_b = max(1.0, st_map["shm"]["tot"] + st_map["nvme"]["tot"])
+            done_b = min(tot_b, st_map["shm"]["done"] + st_map["nvme"]["done"])
+            spd_b = st_map["shm"]["spd"] + st_map["nvme"]["spd"]
+            shm_ok = st_map["shm"]["finished"]
+            nvme_ok = st_map["nvme"]["finished"]
+        if last_tot_done < 0 or (done_b - last_tot_done) >= 2 * 1024 * 1024:
+            last_tot_done = done_b
+            last_tot_prog_ts = time.time()
+        elif (time.time() - last_tot_prog_ts) >= 55.0:
+            log("  ⚠️ [双盘防卡死] 检测到云盘双路连续 55s 零进展，中止双盘并发并回退单路温和续传...")
+            with st_lock:
+                for k_p in ("shm", "nvme"):
+                    pr = st_map[k_p].get("proc")
+                    if pr and pr.poll() is None:
+                        try:
+                            pr.terminate()
+                        except Exception:
+                            pass
+            break
+        pct = min(99, int(done_b * 100.0 / tot_b))
+        done_g = done_b / (1024 ** 3)
+        tot_g = tot_b / (1024 ** 3)
+        spd_m = spd_b / (1024 ** 2)
+        spd_str = f"{spd_m/1024.0:.2f} GiB/s" if spd_m >= 1024.0 else f"{spd_m:.1f} MiB/s"
+        if full_shm_mode:
+            if shm_ok and not nvme_ok:
+                tag_extra = " · 全内存盘 · 62G已就绪"
+            elif nvme_ok and not shm_ok:
+                tag_extra = " · 全内存盘 · 73G底座已就绪"
+            else:
+                tag_extra = " · 全内存盘双路并发"
+        else:
+            tag_extra = " · 内存盘62G已就绪" if shm_ok else " · 双盘并行"
+        log(f"  [云盘极速预热] {storage_folder}: {pct}% ({done_g:.2f} GiB/{tot_g:.2f} GiB, {spd_str}{tag_extra})")
+
+    th_shm.join()
+    th_nvme.join()
+    if full_shm_mode:
+        # 同步根目录及 FL2VA/Ref2VA 下的小配置文件（如 model_index.json）软链到 target_dir
+        for rel_cfg in ("FL2VA/model_index.json", "Ref2VA/model_index.json", "model_index.json"):
+            src_c = os.path.join(shm_base_dir, rel_cfg)
+            dst_c = os.path.join(target_dir, rel_cfg)
+            if os.path.isfile(src_c) and not os.path.exists(dst_c):
+                os.makedirs(os.path.dirname(dst_c), exist_ok=True)
+                try:
+                    os.symlink(src_c, dst_c)
+                except Exception:
+                    pass
+    if st_map["shm"]["rc"] == 0 and st_map["nvme"]["rc"] == 0:
+        log(f"  [云盘极速预热] {storage_folder}: 100% ({'全内存盘极速预热完成' if full_shm_mode else '双盘并行预热完成'}, 已就绪)")
+        return True
+    return False
+
+
+def _pull_glm53_dual_disk_if_possible(folder_name: str, target_dir: str) -> bool:
+    """GLM-5.3-Flash (100~156 GiB EXL3) 安全双盘并行分流：
+    - 176GB 大内存 G4：将安全额度内（<=76 GiB，约前 11 个分片）直写 /dev/shm 内存盘（4~6 GiB/s，~15秒完成），
+      同时将剩余分片 + DFlash2 + 视觉组件并发写入 /content 并软链透明合并至 target_dir；
+    - 严格保留 ~98 GiB 宿主机内存给 Project Maya (--glm-ram-resident) 与 KV 缓存，零 OOM 风险且总预热提速 2× 以上！
+    """
+    rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
+    if not (os.path.exists(rc_conf) and shutil.which("rclone") and os.path.isdir("/dev/shm")):
+        return False
+    tot_ram_gb, _ = _get_host_mem_gb()
+    if tot_ram_gb < 140.0:
+        return False
+    shm_total_bytes = _try_expand_shm_for_minimax(150)
+    shm_budget_gb = min(76.0, max(0.0, tot_ram_gb - 98.0))
+    if shm_budget_gb < 35.0 or shm_total_bytes < int((shm_budget_gb + 8.0) * (1024 ** 3)):
+        return False
+
+    remote_src = f"gdrive:models/{folder_name}"
+    try:
+        ls_out = subprocess.check_output(
+            [
+                "rclone", "lsf", remote_src, "--config", rc_conf, "-R", "--files-only", "--format", "sp",
+                "--exclude", "maya_bin_*.tar.gz", "--exclude", "pack/**",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=25,
+            text=True,
+        )
+    except Exception:
+        return False
+
+    entries: List[Tuple[str, int]] = []
+    for raw in ls_out.splitlines():
+        ln = raw.strip()
+        if ";" not in ln:
+            continue
+        sz_s, rel_p = ln.split(";", 1)
+        rel_p = rel_p.strip()
+        if not rel_p:
+            continue
+        try:
+            rsz = int(sz_s.strip())
+        except ValueError:
+            rsz = 0
+        entries.append((rel_p, max(0, rsz)))
+
+    sf_entries = sorted(
+        [(rp, sz) for rp, sz in entries if rp.lower().endswith(".safetensors") and "/" not in rp],
+        key=lambda x: x[0],
+    )
+    if len(sf_entries) < 4:
+        return False
+
+    # 若 /content 已完整缓存全部实体分片，直接复用 0 秒不重拉
+    existing_nvme_sf = sum(
+        1 for rp, sz in sf_entries
+        if os.path.isfile(os.path.join(target_dir, rp))
+        and not os.path.islink(os.path.join(target_dir, rp))
+        and (sz <= 0 or os.path.getsize(os.path.join(target_dir, rp)) == sz)
+    )
+    if existing_nvme_sf >= len(sf_entries) - 1:
+        return False
+
+    budget_bytes = int(shm_budget_gb * (1024 ** 3))
+    shm_files: List[Tuple[str, int]] = []
+    shm_sum = 0
+    for rp, sz in sf_entries:
+        if shm_sum + sz <= budget_bytes:
+            shm_files.append((rp, sz))
+            shm_sum += sz
+    if len(shm_files) < 2 or shm_sum < 20 * (1024 ** 3):
+        return False
+
+    shm_set = {rp for rp, _ in shm_files}
+    nvme_sum = sum(sz for rp, sz in entries if rp not in shm_set)
+
+    shm_root = "/dev/shm/local_models"
+    shm_dir = os.path.join(shm_root, f"{folder_name}_shm")
+    os.makedirs(shm_dir, exist_ok=True)
+    for other in sorted(os.listdir(shm_root)):
+        if other == f"{folder_name}_shm":
+            continue
+        op = os.path.join(shm_root, other)
+        try:
+            if os.path.islink(op) or os.path.isfile(op):
+                os.unlink(op)
+            elif os.path.isdir(op):
+                shutil.rmtree(op, ignore_errors=True)
+        except Exception:
+            pass
+    try:
+        du_now = shutil.disk_usage("/dev/shm")
+        already_shm = sum(
+            os.path.getsize(os.path.join(shm_dir, rp))
+            for rp, _ in shm_files
+            if os.path.isfile(os.path.join(shm_dir, rp))
+        )
+        if (du_now.free + already_shm) < shm_sum + 4 * (1024 ** 3):
+            return False
+    except Exception:
+        return False
+
+    os.makedirs(target_dir, exist_ok=True)
+    has_custom_cid = _rclone_has_custom_client_id(rc_conf)
+    if has_custom_cid:
+        shm_tr, shm_st, shm_buf = "16", "16", "64M"
+        nv_tr, nv_st, nv_buf = "8", "4", "32M"
+        pacer_sleep = "10ms"
+    else:
+        shm_tr, shm_st, shm_buf = "6", "4", "32M"
+        nv_tr, nv_st, nv_buf = "4", "2", "16M"
+        pacer_sleep = "15ms"
+
+    cmd_shm = [
+        "rclone", "copy", remote_src, shm_dir,
+        "--config", rc_conf,
+        "--transfers", shm_tr, "--multi-thread-streams", shm_st,
+        "--multi-thread-cutoff", "64M", "--buffer-size", shm_buf, "--drive-chunk-size", "128M",
+        "--drive-pacer-min-sleep", pacer_sleep, "--timeout", "30s", "--contimeout", "15s",
+        "--size-only", "--stats", "2s", "--stats-one-line", "-v",
+    ]
+    for rp, _ in shm_files:
+        cmd_shm.extend(["--include", f"/{rp}"])
+
+    cmd_nvme = [
+        "rclone", "copy", remote_src, target_dir,
+        "--config", rc_conf,
+        "--transfers", nv_tr, "--multi-thread-streams", nv_st,
+        "--multi-thread-cutoff", "64M", "--buffer-size", nv_buf, "--drive-chunk-size", "128M",
+        "--drive-pacer-min-sleep", pacer_sleep, "--timeout", "30s", "--contimeout", "15s",
+        "--size-only", "--stats", "2s", "--stats-one-line", "-v",
+        "--exclude", "maya_bin_*.tar.gz", "--exclude", "pack/**",
+    ]
+    for rp, _ in shm_files:
+        cmd_nvme.extend(["--exclude", f"/{rp}"])
+
+    log(
+        f"⚡ [GLM 双盘并行极速预热] 前 {len(shm_files)} 分片 ({shm_sum/(1024**3):.1f} GiB, {shm_tr}×{shm_st}) → /dev/shm 内存盘 ‖ "
+        f"剩余分片与组件 ({nvme_sum/(1024**3):.1f} GiB, {nv_tr}×{nv_st}) → /content 同步并发拉取！"
+    )
+    st_lock = __import__("threading").Lock()
+    st_map: Dict[str, Dict[str, Any]] = {
+        "shm": {"done": 0.0, "tot": float(max(1, shm_sum)), "spd": 0.0, "finished": False, "rc": 0, "proc": None},
+        "nvme": {"done": 0.0, "tot": float(max(1, nvme_sum)), "spd": 0.0, "finished": False, "rc": 0, "proc": None},
+    }
+
+    def _run_glm_stream(key: str, cmd: List[str]):
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        with st_lock:
+            st_map[key]["proc"] = proc
+        assert proc.stdout is not None
+        last_warn = 0.0
+        for raw_ln in proc.stdout:
+            ln = raw_ln.strip()
+            m = re.search(r"([\d.]+\s*[KMGT]?i?B)\s*/\s*([\d.]+\s*[KMGT]?i?B),\s*(\d+)%,\s*([\d.]+\s*[KMGT]?i?B/s)", ln)
+            if m:
+                d_b = _parse_rclone_size_bytes(m.group(1))
+                t_b = _parse_rclone_size_bytes(m.group(2))
+                s_b = _parse_rclone_size_bytes(m.group(4).replace("/s", ""))
+                with st_lock:
+                    st_map[key]["done"] = d_b
+                    if t_b > 0:
+                        st_map[key]["tot"] = t_b
+                    st_map[key]["spd"] = s_b
+            elif any(k in ln.lower() for k in ("403", "ratelimit", "pacer", "error", "quota")):
+                now_w = time.time()
+                if now_w - last_warn >= 12.0:
+                    last_warn = now_w
+                    log(f"  ⚠️ [rclone/{key}] {ln[:170]}")
+        rc = proc.wait()
+        with st_lock:
+            st_map[key]["finished"] = True
+            st_map[key]["rc"] = rc
+            if rc == 0:
+                st_map[key]["done"] = max(st_map[key]["done"], st_map[key]["tot"])
+                st_map[key]["spd"] = 0.0
+
+    th_shm = __import__("threading").Thread(target=_run_glm_stream, args=("shm", cmd_shm), daemon=True)
+    th_nvme = __import__("threading").Thread(target=_run_glm_stream, args=("nvme", cmd_nvme), daemon=True)
+    th_shm.start()
+    th_nvme.start()
+
+    last_tot_done = -1.0
+    last_tot_prog_ts = time.time()
+    shm_gb_lbl = int(round(shm_sum / (1024 ** 3)))
+    while th_shm.is_alive() or th_nvme.is_alive():
+        time.sleep(2.0)
+        with st_lock:
+            tot_b = max(1.0, st_map["shm"]["tot"] + st_map["nvme"]["tot"])
+            done_b = min(tot_b, st_map["shm"]["done"] + st_map["nvme"]["done"])
+            spd_b = st_map["shm"]["spd"] + st_map["nvme"]["spd"]
+            shm_ok = st_map["shm"]["finished"]
+        if last_tot_done < 0 or (done_b - last_tot_done) >= 2 * 1024 * 1024:
+            last_tot_done = done_b
+            last_tot_prog_ts = time.time()
+        elif (time.time() - last_tot_prog_ts) >= 55.0:
+            log("  ⚠️ [GLM 双盘防卡死] 检测到云盘双路连续 55s 零进展，回退单路续传...")
+            with st_lock:
+                for k_p in ("shm", "nvme"):
+                    pr = st_map[k_p].get("proc")
+                    if pr and pr.poll() is None:
+                        try:
+                            pr.terminate()
+                        except Exception:
+                            pass
+            break
+        pct = min(99, int(done_b * 100.0 / tot_b))
+        done_g = done_b / (1024 ** 3)
+        tot_g = tot_b / (1024 ** 3)
+        spd_m = spd_b / (1024 ** 2)
+        spd_str = f"{spd_m/1024.0:.2f} GiB/s" if spd_m >= 1024.0 else f"{spd_m:.1f} MiB/s"
+        tag_extra = f" · 内存盘{shm_gb_lbl}G已就绪" if shm_ok else " · 双盘并行"
+        log(f"  [云盘极速预热] {folder_name}: {pct}% ({done_g:.2f} GiB/{tot_g:.2f} GiB, {spd_str}{tag_extra})")
+
+    th_shm.join()
+    th_nvme.join()
+
+    # 将内存盘分片透明软链进 target_dir（exl3_pack.py 无缝识别全部分片！）
+    for rp, _ in shm_files:
+        src_p = os.path.join(shm_dir, rp)
+        dst_p = os.path.join(target_dir, rp)
+        if os.path.isfile(src_p):
+            if os.path.islink(dst_p):
+                if os.readlink(dst_p) != src_p:
+                    os.unlink(dst_p)
+                    os.symlink(src_p, dst_p)
+            elif os.path.exists(dst_p):
+                try:
+                    os.remove(dst_p)
+                    os.symlink(src_p, dst_p)
+                except Exception:
+                    pass
+            else:
+                os.symlink(src_p, dst_p)
+
+    if st_map["shm"]["rc"] == 0 and st_map["nvme"]["rc"] == 0:
+        log(f"  [云盘极速预热] {folder_name}: 100% (双盘并行完成 · 内存盘{shm_gb_lbl}G+系统盘透明合并, 已就绪)")
         return True
     return False
 
@@ -1163,7 +1874,7 @@ class _TqdmProgressCapture:
                             JOB_STATE["message"] = f"{prefix}🎬 正在扩散采样生成有声视频: 第 {cur_s}/{tot_s} 步 (总进度 {overall_pct}%)"
                         else:
                             sub_pct = 88.0 + (pct * 0.11)
-                            overall_pct = min(99, max(88, int(base_pct + (sub_pct / 100.0) * span_pct)))
+                            overall_pct = min(99, max(5, int(base_pct + (sub_pct / 100.0) * span_pct)))
                             JOB_STATE["pct"] = overall_pct
                             JOB_STATE["message"] = f"{prefix}🎞️ 采样完成，正在合成音视频画面: {cur_s}/{tot_s} 帧 (总进度 {overall_pct}%)"
             else:
@@ -1469,7 +2180,57 @@ def _enable_g4_vram_optimizations(pipe, total_vram_gb: float):
                     mod.preparing()
                 except Exception:
                     pass
+            # 权重已永久常驻 96GB 显存，立即断开对磁盘/内存盘的 DiskMap 文件句柄（避免占住 tmpfs 页面无法回收）
+            dm = getattr(mod, "disk_map", None)
+            if dm is not None:
+                try:
+                    if hasattr(dm, "files") and isinstance(dm.files, list):
+                        dm.files.clear()
+                except Exception:
+                    pass
+                try:
+                    mod.disk_map = None
+                except Exception:
+                    pass
     torch.cuda.synchronize()
+    gc.collect()
+
+    # 若启用了 150G 全内存盘预热（62G transformer + 73G 底座全在 /dev/shm），在 dit 永久锁入 96GB 显存后、
+    # 加载 57.5G text_encoder 入内存前，先安全释放已入显存的 62G transformer 内存盘文件，保证全程 >45GiB 内存余量绝不 OOM！
+    # （保留 73G 共享底座在 /dev/shm，后续 FL2VA <-> Ref2VA 互切 0 秒复用底座 + 12 秒拉新 transformer！）
+    try:
+        mem_avail_kb = 0.0
+        with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+            for _ln in _mf:
+                if _ln.startswith("MemAvailable:"):
+                    mem_avail_kb = float(_ln.split()[1])
+                    break
+        mem_avail_gb = mem_avail_kb / (1024.0 * 1024.0)
+        dit_sub_rel = "Ref2VA/transformer" if MODEL_VARIANT == "Ref2VA" else "FL2VA/transformer"
+        tr_real_dir = os.path.realpath(os.path.join(MODEL_DIR, dit_sub_rel))
+        if tr_real_dir.startswith("/dev/shm/") and os.path.isdir(tr_real_dir) and mem_avail_gb < 78.0:
+            freed_b = 0
+            for _fn in os.listdir(tr_real_dir):
+                if _fn.endswith(".safetensors"):
+                    _fp = os.path.join(tr_real_dir, _fn)
+                    try:
+                        freed_b += os.path.getsize(_fp)
+                        os.unlink(_fp)
+                    except Exception:
+                        pass
+            gc.collect()
+            mem_after_gb = mem_avail_gb
+            with open("/proc/meminfo", "r", encoding="utf-8") as _mf2:
+                for _ln in _mf2:
+                    if _ln.startswith("MemAvailable:"):
+                        mem_after_gb = float(_ln.split()[1]) / (1024.0 * 1024.0)
+                        break
+            print(
+                f"SHM_TR_RELEASED_AFTER_VRAM_LOCK: freed={freed_b/(1024**3):.1f}GiB avail={mem_after_gb:.1f}GiB",
+                flush=True,
+            )
+    except Exception as _e_rel:
+        print(f"SHM_TR_RELEASE_WARN: {_e_rel}", flush=True)
 
     te_model = getattr(pipe, "text_encoder", None)
     if te_model is not None:
@@ -1966,17 +2727,25 @@ def _run_video_job(payload: dict):
                 )
                 if neg_prompt:
                     call_kwargs["negative_prompt"] = neg_prompt
+                ref2va_speed_mode = str(payload.get("ref2va_speed_mode") or "balanced").strip().lower()
+                if ref2va_speed_mode not in ("fast", "balanced", "quality"):
+                    ref2va_speed_mode = "balanced"
                 if is_ref2va and ref2va_refs:
                     _out_short = min(int(width), int(height))
                     _ref_v_short = max(384, _out_short)
                     _ref_v_max_px = int(width) * int(height)
-                    _ref_i_short = 1024
+                    if ref2va_speed_mode == "fast":
+                        _ref_i_short = 512 if _out_short <= 512 else 640
+                    elif ref2va_speed_mode == "quality":
+                        _ref_i_short = 1024
+                    else:
+                        _ref_i_short = 640 if _out_short <= 512 else 768
                     call_kwargs["references"] = ref2va_refs
                     call_kwargs["ref_image_short_edge"] = _ref_i_short
                     call_kwargs["ref_video_short_edge"] = _ref_v_short
                     call_kwargs["ref_video_max_pixels"] = _ref_v_max_px
                     print(
-                        f"REF2VA_FAST_RES: out={width}x{height} ref_video_short={_ref_v_short} ref_video_max_px={_ref_v_max_px} ref_image_short={_ref_i_short}",
+                        f"REF2VA_FAST_RES: speed={ref2va_speed_mode} out={width}x{height} ref_video_short={_ref_v_short} ref_video_max_px={_ref_v_max_px} ref_image_short={_ref_i_short}",
                         flush=True,
                     )
                 else:
@@ -2011,8 +2780,15 @@ def _run_video_job(payload: dict):
                         PIPELINE.dit._tc_thresh = 0.0
                     elif is_ref2va:
                         PIPELINE.dit._tc_enabled = True
-                        PIPELINE.dit._tc_max_skips = 1
-                        PIPELINE.dit._tc_thresh = min(_base_tc_thresh, 0.08)
+                        if ref2va_speed_mode == "fast":
+                            PIPELINE.dit._tc_max_skips = 2
+                            PIPELINE.dit._tc_thresh = max(_base_tc_thresh, 0.13)
+                        elif ref2va_speed_mode == "quality":
+                            PIPELINE.dit._tc_max_skips = 1
+                            PIPELINE.dit._tc_thresh = min(_base_tc_thresh, 0.08)
+                        else:
+                            PIPELINE.dit._tc_max_skips = 2
+                            PIPELINE.dit._tc_thresh = min(_base_tc_thresh, 0.105)
                     else:
                         PIPELINE.dit._tc_enabled = True
                         PIPELINE.dit._tc_max_skips = 2
@@ -5098,11 +5874,14 @@ def _ensure_minimax_image_engine(update_job_state: bool = True):
             if JOB_STATE.get("running") and total and total <= 20:
                 cur_s = max(0, min(int(total), int(value)))
                 tot_s = max(1, int(total))
-                ov_pct = min(94, max(12, 12 + int(round((cur_s / float(tot_s)) * 80))))
+                b_idx = max(0, int(JOB_STATE.get("batch_idx") or 0))
+                b_cnt = max(1, int(JOB_STATE.get("batch_count") or 1))
+                b_pref = f"[连抽 {b_idx + 1}/{b_cnt}] " if b_cnt > 1 else ""
+                ov_pct = min(98, max(8, 8 + int(round(((b_idx + (cur_s / float(tot_s)) * 0.90) / float(b_cnt)) * 90))))
                 JOB_STATE["step"] = cur_s
                 JOB_STATE["total_steps"] = tot_s
                 JOB_STATE["pct"] = ov_pct
-                JOB_STATE["message"] = f"📸 [MiniMax-H3-Image] 正在 6 步极速扩散采样: 第 {cur_s}/{tot_s} 步 (总进度 {ov_pct}%)"
+                JOB_STATE["message"] = f"📸 {b_pref}[MiniMax-H3-Image] 正在 6 步极速扩散采样: 第 {cur_s}/{tot_s} 步 (总进度 {ov_pct}%)"
 
         comfy.utils.set_progress_bar_global_hook(_progress_hook)
 
@@ -5497,6 +6276,8 @@ def _run_image_job(payload: dict):
                 b_seed = (random.randint(1, 2**31 - 1) if (rand_seed and b_i > 0) else (cur_seed + b_i))
                 last_seed = b_seed
                 b_pref = f"[连抽 {b_i + 1}/{batch_count}] " if batch_count > 1 else ""
+                JOB_STATE["batch_idx"] = b_i
+                JOB_STATE["batch_count"] = batch_count
                 sampled = nodes.KSampler().sample(
                     model=unet,
                     seed=b_seed,
@@ -5510,13 +6291,18 @@ def _run_image_job(payload: dict):
                     denoise=1.0,
                 )[0]
 
+                vae_pct = min(99, max(9, 8 + int(round(((b_i + 0.95) / float(batch_count)) * 90))))
                 JOB_STATE.update({
-                    "pct": min(98, int(round(((b_i + 0.9) / float(batch_count)) * 90)) + 8),
-                    "message": f"🖼️ {b_pref}[MiniMax-H3-Image] 正在通过 24 层 2D ViT VAE 解码 {width}×{height} ({mp_val}MP) 原生超清大图...",
+                    "pct": vae_pct,
+                    "message": f"🖼️ {b_pref}[MiniMax-H3-Image] 正在通过 24 层 2D ViT VAE 解码 {width}×{height} ({mp_val}MP) 原生超清大图 (总进度 {vae_pct}%)...",
                 })
                 decoded = nodes.VAEDecode().decode(vae, sampled)[0]
                 img_np = (decoded[0].detach().cpu().numpy().clip(0.0, 1.0) * 255.0).astype(np.uint8)
-                pil_out = PIL.Image.fromarray(img_np)
+                if img_np.ndim == 4:
+                    img_np = img_np[0]
+                if img_np.ndim == 3 and img_np.shape[-1] > 3:
+                    img_np = img_np[..., :3]
+                pil_out = PIL.Image.fromarray(img_np).convert("RGB")
 
                 dt_i = round(time.time() - t0, 1)
                 ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
@@ -5921,792 +6707,6 @@ def _start_minimax_h3_image_server_on_30000(target_dir: str, total_gb: float = 4
         time.sleep(1)
 
 
-QWEN_IMAGE_21_SERVER_CODE = r'''#!/usr/bin/env python3
-import base64
-import gc
-import io
-import json
-import math
-import os
-import random
-import shutil
-import subprocess
-import sys
-import threading
-import time
-import urllib.error
-import urllib.request
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-
-COMFY_DIR = "/content/ComfyUI"
-if COMFY_DIR not in sys.path:
-    sys.path.insert(0, COMFY_DIR)
-
-MODEL_DIR = os.environ.get("QWEN_IMAGE_21_MODEL_DIR", "/content/local_models/Qwen-Image-2.1-Uncensored")
-OUTPUT_DIR = "/content/outputs"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-BASE_MODELS = {
-    "chatr": "qwen-image-2.1-step90000-BF16.safetensors",
-    "official": "qwen_image_2.1_bf16.safetensors",
-}
-CLIP_FN = "qwen3vl_8b_bf16_heretic.safetensors"
-VAE_FN = "qwen_image_2.1_vae_bf16.safetensors"
-
-GPU_LOCK = threading.Lock()
-ENGINE_INIT_LOCK = threading.Lock()
-_QWEN_ENGINE = {
-    "unet": None,
-    "unet_key": "",
-    "clip": None,
-    "vae": None,
-}
-ENGINE_READY = False
-
-JOB_STATE = {
-    "running": False,
-    "pct": 0,
-    "step": 0,
-    "total_steps": 50,
-    "message": "就绪：Qwen-Image-2.1 (满血 BF16 破限双底模 + 3D控姿势/改图/LoRA) 待命中...",
-    "latest_video": "",
-    "completed_videos": [],
-    "error": "",
-    "seed": 42,
-    "elapsed_s": 0.0,
-    "final_prompt": "",
-    "engine_ready": False,
-}
-
-
-def _list_history_files():
-    out = []
-    if not os.path.isdir(OUTPUT_DIR):
-        return out
-    for fn in sorted(os.listdir(OUTPUT_DIR), reverse=True):
-        if not fn.lower().endswith((".png", ".jpg", ".jpeg", ".mp4")):
-            continue
-        if fn.startswith("_tmp_") or fn.startswith("guide_"):
-            continue
-        p = os.path.join(OUTPUT_DIR, fn)
-        if os.path.isfile(p) and os.path.getsize(p) > 2048:
-            out.append({"name": fn, "size_mb": round(os.path.getsize(p) / (1024 * 1024), 2)})
-            if len(out) >= 60:
-                break
-    return out
-
-
-def _sync_comfy_symlinks():
-    for sub in ("diffusion_models", "text_encoders", "vae", "loras"):
-        src_sub = os.path.join(MODEL_DIR, sub)
-        dst_sub = os.path.join(COMFY_DIR, "models", sub)
-        os.makedirs(dst_sub, exist_ok=True)
-        if not os.path.isdir(src_sub):
-            continue
-        for fn in os.listdir(src_sub):
-            if not fn.lower().endswith(".safetensors"):
-                continue
-            src_p = os.path.join(src_sub, fn)
-            dst_p = os.path.join(dst_sub, fn)
-            if os.path.isfile(src_p) and not os.path.exists(dst_p):
-                try:
-                    os.symlink(src_p, dst_p)
-                except Exception:
-                    shutil.copy2(src_p, dst_p)
-
-
-def _list_available_loras():
-    _sync_comfy_symlinks()
-    lora_dir = os.path.join(COMFY_DIR, "models", "loras")
-    res = []
-    if os.path.isdir(lora_dir):
-        for fn in sorted(os.listdir(lora_dir)):
-            if fn.lower().endswith(".safetensors"):
-                res.append(fn)
-    return res
-
-
-def _ensure_qwen21_engine(base_key: str = "chatr", update_job_state: bool = True):
-    global ENGINE_READY
-    req_key = "official" if str(base_key or "").strip().lower() == "official" else "chatr"
-    with ENGINE_INIT_LOCK:
-        _sync_comfy_symlinks()
-        target_unet_fn = BASE_MODELS[req_key]
-        if not os.path.exists(os.path.join(COMFY_DIR, "models", "diffusion_models", target_unet_fn)):
-            alt_key = "official" if req_key == "chatr" else "chatr"
-            if os.path.exists(os.path.join(COMFY_DIR, "models", "diffusion_models", BASE_MODELS[alt_key])):
-                req_key = alt_key
-                target_unet_fn = BASE_MODELS[req_key]
-
-        if (
-            _QWEN_ENGINE["unet"] is not None
-            and _QWEN_ENGINE["unet_key"] == req_key
-            and _QWEN_ENGINE["clip"] is not None
-            and _QWEN_ENGINE["vae"] is not None
-        ):
-            ENGINE_READY = True
-            return _QWEN_ENGINE["unet"], _QWEN_ENGINE["clip"], _QWEN_ENGINE["vae"], req_key
-
-        import torch
-        import comfy.utils
-        import nodes
-
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-
-        if update_job_state:
-            b_lbl = "ChatR 无审查 Omni BF16" if req_key == "chatr" else "官方满血 BF16"
-            JOB_STATE.update({
-                "pct": 5,
-                "message": f"🚀 [Qwen-Image-2.1] 正在将 {b_lbl} (13.25G) + Heretic BF16 破限编码器 (16.33G) 装载至显存...",
-            })
-
-        def _progress_hook(value, total, preview_image=None, node_id=None):
-            if os.path.exists("/content/.cancel_minimax") or os.path.exists("/content/.cancel_qwen21"):
-                for cf in ("/content/.cancel_minimax", "/content/.cancel_qwen21"):
-                    try:
-                        if os.path.exists(cf):
-                            os.unlink(cf)
-                    except Exception:
-                        pass
-                raise RuntimeError("🛑 已手动停止 Qwen-Image-2.1 生图任务")
-            if JOB_STATE.get("running") and total and total <= 120:
-                cur_s = max(0, min(int(total), int(value)))
-                tot_s = max(1, int(total))
-                ov_pct = min(94, max(12, 12 + int(round((cur_s / float(tot_s)) * 80))))
-                JOB_STATE["step"] = cur_s
-                JOB_STATE["total_steps"] = tot_s
-                JOB_STATE["pct"] = ov_pct
-                JOB_STATE["message"] = f"🎨 [Qwen-Image-2.1 BF16] 正在高清扩散采样: 第 {cur_s}/{tot_s} 步 (总进度 {ov_pct}%)"
-
-        comfy.utils.set_progress_bar_global_hook(_progress_hook)
-
-        with torch.inference_mode():
-            if _QWEN_ENGINE["unet"] is not None and _QWEN_ENGINE["unet_key"] != req_key:
-                _QWEN_ENGINE["unet"] = None
-                gc.collect()
-                torch.cuda.empty_cache()
-
-            if _QWEN_ENGINE["unet"] is None:
-                _QWEN_ENGINE["unet"] = nodes.UNETLoader().load_unet(target_unet_fn, "default")[0]
-                _QWEN_ENGINE["unet_key"] = req_key
-            if _QWEN_ENGINE["clip"] is None:
-                _QWEN_ENGINE["clip"] = nodes.CLIPLoader().load_clip(CLIP_FN, "qwen_image", "default")[0]
-            if _QWEN_ENGINE["vae"] is None:
-                _QWEN_ENGINE["vae"] = nodes.VAELoader().load_vae(VAE_FN)[0]
-
-        ENGINE_READY = True
-        return _QWEN_ENGINE["unet"], _QWEN_ENGINE["clip"], _QWEN_ENGINE["vae"], req_key
-
-
-def _warmup_qwen21_bg():
-    try:
-        with GPU_LOCK:
-            _, _, _, act_k = _ensure_qwen21_engine("chatr", update_job_state=False)
-            if not JOB_STATE.get("running"):
-                b_lbl = "ChatR 无审查 BF16" if act_k == "chatr" else "官方满血 BF16"
-                JOB_STATE["message"] = f"⚡ 就绪：Qwen-Image-2.1 ({b_lbl} + Heretic BF16 破限编码器 · 30.2G常驻显存)"
-                JOB_STATE["engine_ready"] = True
-    except Exception as e:
-        print(f"[Qwen-Image-2.1 Warmup Error] {e}", flush=True)
-
-
-def _pil_from_b64(b64_str: str):
-    import PIL.Image
-    raw_b = str(b64_str).split(",", 1)[-1]
-    return PIL.Image.open(io.BytesIO(base64.b64decode(raw_b))).convert("RGB")
-
-
-def _tensor_from_pil(pil_im):
-    import numpy as np
-    import torch
-    arr = np.asarray(pil_im.convert("RGB"), dtype=np.float32) / 255.0
-    return torch.from_numpy(arr).unsqueeze(0)
-
-
-def _is_already_mannequin_pil(pil_im) -> bool:
-    import numpy as np
-    arr = np.asarray(pil_im.convert("RGB").resize((128, 128)), dtype=np.float32)
-    chroma = float(np.mean(np.abs(arr[:, :, 0] - arr[:, :, 1]) + np.abs(arr[:, :, 1] - arr[:, :, 2])))
-    return chroma < 14.0
-
-
-def _convert_pose_to_clay_pil(pose_b64: str, fallback_pil):
-    """自动将彩色动漫/真人姿势参考图在 GPU 上 0.4s 转为无纹理 3D 素白模，彻底防止原图人脸/发色/服装串入结果"""
-    try:
-        if "/content" not in sys.path:
-            sys.path.insert(0, "/content")
-        import guide_preprocessor
-        res = guide_preprocessor.preprocess_guide(
-            {"guide_mode": "clay", "ref_image_b64": pose_b64},
-            OUTPUT_DIR,
-            gpu_lock=None,
-        )
-        if res.get("ok") and res.get("preview_b64"):
-            return _pil_from_b64(res["preview_b64"]), True
-    except Exception as e_clay:
-        print(f"[Qwen-Image-2.1 AutoClay fallback] {e_clay}", flush=True)
-    return fallback_pil, False
-
-
-@__import__("torch").inference_mode()
-def _run_qwen21_job(payload: dict):
-    global JOB_STATE
-    t0 = time.time()
-    try:
-        import numpy as np
-        import PIL.Image
-        import torch
-        import nodes
-        from comfy_extras.nodes_qwen import TextEncodeQwenImage21
-
-        sub_mode = str(payload.get("qwen_sub_mode") or "t2i").strip().lower()
-        if sub_mode not in ("t2i", "edit", "pose"):
-            sub_mode = "t2i"
-        base_model_key = str(payload.get("qwen_base_model") or "chatr").strip().lower()
-        raw_prompt = str(payload.get("prompt") or "").strip()
-        neg_prompt = str(payload.get("negative_prompt") or "").strip()
-
-        steps = max(4, min(60, int(payload.get("steps") or (25 if sub_mode == "pose" else 50))))
-        cfg_val = max(1.0, min(8.0, float(payload.get("cfg") or (1.0 if sub_mode == "pose" else 2.5))))
-        sampler_name = str(payload.get("sampler_name") or ("euler" if sub_mode == "pose" else "er_sde")).strip()
-        scheduler = str(payload.get("scheduler") or ("simple" if sub_mode == "pose" else "beta")).strip()
-        edit_res = max(512, min(2048, int(payload.get("qwen_edit_res") or 1024)))
-
-        batch_count = max(1, min(4, int(payload.get("batch_count") or 1)))
-        base_seed = int(payload.get("seed") if payload.get("seed") is not None else -1)
-        rand_seed = bool(payload.get("randomize_seed")) or (base_seed < 0)
-        cur_seed = random.randint(1, 2**31 - 1) if rand_seed else base_seed
-
-        res_str = str(payload.get("resolution") or "1152x1728").strip().lower()
-        use_auto_ref_latent = (res_str == "auto" and sub_mode in ("edit", "pose"))
-        width, height = 1152, 1728
-        if "x" in res_str:
-            try:
-                w_s, h_s = res_str.split("x", 1)
-                width = max(512, min(2560, (int(w_s) // 32) * 32))
-                height = max(512, min(2560, (int(h_s) // 32) * 32))
-            except Exception:
-                width, height = 1152, 1728
-
-        lora_1 = str(payload.get("qwen_lora_1") or "").strip()
-        lora_1_str = float(payload.get("qwen_lora_1_strength") if payload.get("qwen_lora_1_strength") is not None else 1.0)
-        lora_2 = str(payload.get("qwen_lora_2") or "").strip()
-        lora_2_str = float(payload.get("qwen_lora_2_strength") if payload.get("qwen_lora_2_strength") is not None else 1.0)
-
-        char_b64 = str(payload.get("qwen_char_b64") or "").strip()
-        pose_b64 = str(payload.get("qwen_pose_b64") or "").strip()
-        ref_list = [str(x).strip() for x in (payload.get("ref_images_b64") or []) if str(x).strip()]
-        if not char_b64 and ref_list:
-            char_b64 = ref_list[0]
-        auto_clay_pose = bool(payload.get("qwen_auto_clay_pose", True))
-
-        if sub_mode == "pose" and (not char_b64 or not pose_b64):
-            raise RuntimeError("3D 控姿势模式需要同时提供【角色图】和【3D 姿势参考图】！")
-        if sub_mode == "edit" and not char_b64:
-            raise RuntimeError("保脸改图 (Edit) 模式需要至少上传 1 张【角色参考图】！")
-
-        mode_cn = {"t2i": "文生图 T2I", "edit": "保脸改图 Edit", "pose": "3D人偶控姿势"}.get(sub_mode, sub_mode)
-        JOB_STATE.update({
-            "running": True,
-            "pct": 6,
-            "step": 0,
-            "total_steps": steps,
-            "seed": cur_seed,
-            "error": "",
-            "message": f"🎨 [Qwen-Image-2.1 BF16 · {mode_cn}] 正在准备满血模型与 LoRA 挂载...",
-        })
-
-        with GPU_LOCK:
-            unet_base, clip, vae, act_base_key = _ensure_qwen21_engine(base_model_key, update_job_state=True)
-            avail_loras = set(_list_available_loras())
-
-            # 组装 LoRA 链 (不污染底座 unet_base)
-            active_model = unet_base
-            lora_chain = []
-            if sub_mode == "pose" and not any("vnccs" in x.lower() for x in (lora_1, lora_2)):
-                default_vnccs = "VNCCS_QI2_PoseStudioV1.1.safetensors" if "VNCCS_QI2_PoseStudioV1.1.safetensors" in avail_loras else (
-                    "VNCCS_QI2_PoseStudioV3.safetensors" if "VNCCS_QI2_PoseStudioV3.safetensors" in avail_loras else ""
-                )
-                if default_vnccs:
-                    lora_chain.append((default_vnccs, 1.0))
-            if lora_1 and lora_1 in avail_loras and abs(lora_1_str) > 1e-4:
-                lora_chain.append((lora_1, lora_1_str))
-            if lora_2 and lora_2 in avail_loras and lora_2 != lora_1 and abs(lora_2_str) > 1e-4:
-                lora_chain.append((lora_2, lora_2_str))
-
-            for l_fn, l_str in lora_chain:
-                active_model = nodes.LoraLoaderModelOnly().load_lora_model_only(active_model, l_fn, l_str)[0]
-
-            images_dict = {}
-            final_prompt = raw_prompt
-            clay_tag = ""
-
-            if sub_mode == "pose":
-                pose_pil = _pil_from_b64(pose_b64)
-                if auto_clay_pose and not _is_already_mannequin_pil(pose_pil):
-                    JOB_STATE.update({"pct": 8, "message": "🗿 [Qwen-Image-2.1] 正在将所选姿势参考图转为无纹理 3D 素白模（杜绝原图串脸串衣）..."})
-                    pose_pil, converted = _convert_pose_to_clay_pil(pose_b64, pose_pil)
-                    if converted:
-                        clay_tag = " · 🗿3D素模防串脸"
-                char_pil = _pil_from_b64(char_b64)
-                images_dict["image_1"] = _tensor_from_pil(pose_pil)
-                images_dict["image_2"] = _tensor_from_pil(char_pil)
-                base_pose_dir = "replace the pose of <image 2> with the pose of <image 1>. keep the character of <image 2>."
-                if raw_prompt and "replace the pose of <image 2>" not in raw_prompt.lower():
-                    final_prompt = f"{base_pose_dir} {raw_prompt}"
-                elif not raw_prompt:
-                    final_prompt = base_pose_dir
-            elif sub_mode == "edit":
-                if ref_list:
-                    for idx, rb in enumerate(ref_list[:4], start=1):
-                        images_dict[f"image_{idx}"] = _tensor_from_pil(_pil_from_b64(rb))
-                else:
-                    images_dict["image_1"] = _tensor_from_pil(_pil_from_b64(char_b64))
-                if not final_prompt:
-                    final_prompt = "keep the exact character identity and facial features of <image 1>, natural lighting, photorealistic photograph"
-            else:
-                if not final_prompt:
-                    final_prompt = "A hyper-realistic candid portrait photograph, soft natural window lighting, natural skin texture, 8k resolution."
-
-            lora_desc = ", ".join(f"{os.path.splitext(n)[0]}@{s:.2f}" for n, s in lora_chain) if lora_chain else "纯底模"
-            JOB_STATE.update({
-                "pct": 10,
-                "final_prompt": final_prompt,
-                "message": f"🎨 [Qwen-Image-2.1 · {mode_cn}] Heretic BF16 编码中 ({lora_desc}{clay_tag})...",
-            })
-
-            cond_out = TextEncodeQwenImage21.execute(
-                clip=clip,
-                prompt=final_prompt,
-                negative_prompt=neg_prompt,
-                vae=vae,
-                resolution=edit_res if images_dict else 1024,
-                images=images_dict,
-            )
-            positive = cond_out[0]
-            negative = cond_out[1]
-            if use_auto_ref_latent and images_dict:
-                latent = cond_out[2]
-                out_w = int(latent["samples"].shape[3]) * 16
-                out_h = int(latent["samples"].shape[2]) * 16
-            else:
-                latent = nodes.EmptyLatentImage().generate(width, height, 1)[0]
-                out_w, out_h = width, height
-
-            completed_imgs = []
-            last_seed = cur_seed
-            rc_conf = os.path.expanduser("~/.config/rclone/rclone.conf")
-            for b_i in range(batch_count):
-                b_seed = (random.randint(1, 2**31 - 1) if (rand_seed and b_i > 0) else (cur_seed + b_i))
-                last_seed = b_seed
-                b_pref = f"[连抽 {b_i + 1}/{batch_count}] " if batch_count > 1 else ""
-                sampled = nodes.KSampler().sample(
-                    model=active_model,
-                    seed=b_seed,
-                    steps=steps,
-                    cfg=cfg_val,
-                    sampler_name=sampler_name,
-                    scheduler=scheduler,
-                    positive=positive,
-                    negative=negative,
-                    latent_image=latent,
-                    denoise=1.0,
-                )[0]
-                JOB_STATE.update({
-                    "pct": min(98, int(round(((b_i + 0.9) / float(batch_count)) * 90)) + 8),
-                    "message": f"🖼️ {b_pref}[Qwen-Image-2.1 BF16] 正在通过原生 BF16 VAE 解码 {out_w}×{out_h} 高清图...",
-                })
-                decoded = nodes.VAEDecode().decode(vae, sampled)[0]
-                img_np = (decoded[0].detach().cpu().numpy().clip(0.0, 1.0) * 255.0).astype(np.uint8)
-                pil_out = PIL.Image.fromarray(img_np)
-
-                dt_i = round(time.time() - t0, 1)
-                ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                fname = f"qwen_image_21_{sub_mode}_{out_w}x{out_h}_{ts}_dur{max(1, int(round(dt_i)))}s_seed{b_seed}.jpg"
-                out_path = os.path.join(OUTPUT_DIR, fname)
-                pil_out.save(out_path, format="JPEG", quality=96, subsampling=0, optimize=True)
-                completed_imgs.append(fname)
-                JOB_STATE["latest_video"] = fname
-                JOB_STATE["completed_videos"] = list(completed_imgs)
-                del decoded, sampled
-                if os.path.exists(rc_conf) and shutil.which("rclone"):
-                    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
-                    _ym = _dt.now(_tz(_td(hours=8))).strftime("%Y.%m")
-                    subprocess.Popen(
-                        ["rclone", "copy", out_path, f"gdrive:pro6000-output/{_ym}/images", "--config", rc_conf],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-
-            del active_model, latent, positive, negative, images_dict
-            gc.collect()
-            torch.cuda.empty_cache()
-
-        dt = round(time.time() - t0, 1)
-        b_lbl = f"共 {batch_count} 张 · " if batch_count > 1 else ""
-        base_cn = "ChatR无审查BF16" if act_base_key == "chatr" else "官方BF16"
-        JOB_STATE.update({
-            "running": False,
-            "pct": 100,
-            "step": steps,
-            "total_steps": steps,
-            "seed": last_seed,
-            "elapsed_s": dt,
-            "latest_video": completed_imgs[-1] if completed_imgs else "",
-            "completed_videos": completed_imgs,
-            "final_prompt": final_prompt,
-            "message": f"✅ [Qwen-Image-2.1 · {base_cn} · {mode_cn}] {b_lbl}{out_w}×{out_h} 生成完成！耗时 {dt}s ({steps}步 · CFG {cfg_val} · Seed: {last_seed})",
-        })
-    except Exception as e:
-        JOB_STATE.update({
-            "running": False,
-            "error": str(e),
-            "message": f"❌ Qwen-Image-2.1 生成出错: {e}",
-        })
-
-
-class _QwenImage21Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def _send_json(self, data: dict, status: int = 200):
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path.startswith("/health"):
-            self._send_json({
-                "status": "ok",
-                "engine": "qwen-image-2.1",
-                "engine_ready": ENGINE_READY,
-                "active_base": _QWEN_ENGINE.get("unet_key") or "chatr",
-                "loras": _list_available_loras(),
-            })
-            return
-        if self.path.startswith("/v1/qwen_image/loras"):
-            self._send_json({"ok": True, "loras": _list_available_loras(), "active_base": _QWEN_ENGINE.get("unet_key") or "chatr"})
-            return
-        if self.path.startswith("/v1/models") or self.path.startswith("/models"):
-            self._send_json({
-                "object": "list",
-                "data": [{"id": "Qwen-Image-2.1-Uncensored-BF16", "object": "model", "owned_by": "Qwen-Community"}],
-            })
-            return
-        if self.path.startswith("/v1/video/status"):
-            st = dict(JOB_STATE)
-            st["engine_ready"] = ENGINE_READY
-            st["history"] = _list_history_files()
-            self._send_json(st)
-            return
-        if self.path.startswith("/v1/video/upscale_status"):
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:30002/v1/video/upscale_status", timeout=5) as r:
-                    self._send_json(json.loads(r.read().decode("utf-8")))
-            except Exception as e:
-                self._send_json({"running": False, "error": str(e)}, status=503)
-            return
-        if self.path.startswith("/v1/audio/indextts2"):
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:30003{self.path}", timeout=8) as r:
-                    self._send_json(json.loads(r.read().decode("utf-8")), status=r.status)
-            except Exception as e:
-                self._send_json({"ok": False, "ready": False, "error": str(e)}, status=503)
-            return
-        if self.path.startswith("/v1/video/file/"):
-            fname = os.path.basename(self.path.split("/v1/video/file/", 1)[-1].split("?")[0])
-            fpath = os.path.join(OUTPUT_DIR, fname)
-            if not os.path.isfile(fpath):
-                self._send_json({"error": "File not found"}, status=404)
-                return
-            fsize = os.path.getsize(fpath)
-            ctype = "image/png" if fname.lower().endswith(".png") else ("image/jpeg" if fname.lower().endswith((".jpg", ".jpeg")) else "video/mp4")
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Content-Length", str(fsize))
-            self.send_header("Content-Disposition", f'inline; filename="{fname}"')
-            self.end_headers()
-            with open(fpath, "rb") as rf:
-                while True:
-                    buf = rf.read(262144)
-                    if not buf:
-                        break
-                    self.wfile.write(buf)
-            return
-        self._send_json({"status": "ok", "engine": "qwen-image-2.1"})
-
-    def do_POST(self):
-        cl = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(cl).decode("utf-8") if cl > 0 else "{}"
-        try:
-            payload = json.loads(raw) if raw else {}
-        except Exception:
-            payload = {}
-
-        if self.path.startswith("/v1/video/cancel"):
-            open("/content/.cancel_qwen21", "w").write("1")
-            open("/content/.cancel_minimax", "w").write("1")
-            self._send_json({"ok": True, "message": "🛑 正在停止 Qwen-Image-2.1 生成任务..."})
-            return
-
-        if self.path.startswith("/v1/guide/preprocess"):
-            try:
-                if "/content" not in sys.path:
-                    sys.path.insert(0, "/content")
-                import guide_preprocessor
-                res_gp = guide_preprocessor.preprocess_guide(payload, OUTPUT_DIR, gpu_lock=GPU_LOCK)
-                self._send_json(res_gp, status=200 if res_gp.get("ok") else 400)
-            except Exception as e:
-                self._send_json({"ok": False, "error": f"白模/深度预处理失败: {e}"}, status=500)
-            return
-
-        if self.path.startswith("/v1/video/upscale"):
-            try:
-                req2 = urllib.request.Request(
-                    f"http://127.0.0.1:30002{self.path}",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req2, timeout=15) as r2:
-                    self._send_json(json.loads(r2.read().decode("utf-8")), status=r2.status)
-            except Exception as e:
-                self._send_json({"ok": False, "error": str(e)}, status=503)
-            return
-
-        if self.path.startswith("/v1/audio/indextts2"):
-            try:
-                req3 = urllib.request.Request(
-                    f"http://127.0.0.1:30003{self.path}",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req3, timeout=300) as r3:
-                    self._send_json(json.loads(r3.read().decode("utf-8")), status=r3.status)
-            except Exception as e:
-                self._send_json({"ok": False, "error": str(e)}, status=503)
-            return
-
-        if self.path.startswith("/v1/video/generate") or self.path.startswith("/v1/video/generations") or self.path.startswith("/v1/images/generations"):
-            req_m = str(payload.get("mode") or "").strip().lower()
-            if req_m in ("avatar", "t2va", "fl2va", "ref2va") or (req_m == "image" and str(payload.get("image_engine") or "h3") != "qwen21"):
-                self._send_json({"ok": False, "error": "Engine mismatch: qwen-image-2.1 handles qwen_image mode"}, status=503)
-                return
-            for cf in ("/content/.cancel_qwen21", "/content/.cancel_minimax"):
-                try:
-                    if os.path.exists(cf):
-                        os.unlink(cf)
-                except Exception:
-                    pass
-            if JOB_STATE["running"]:
-                self._send_json({"ok": True, "already_running": True, "message": JOB_STATE.get("message") or "当前已有 Qwen-Image-2.1 任务正在运行"})
-                return
-            JOB_STATE.update({
-                "running": True,
-                "pct": 2,
-                "step": 0,
-                "completed_videos": [],
-                "latest_video": "",
-                "error": "",
-                "message": "⏳ Qwen-Image-2.1 (满血 BF16) 任务已提交，正在进入 GPU 渲染队列...",
-            })
-            threading.Thread(target=_run_qwen21_job, args=(payload,), daemon=True).start()
-            self._send_json({"ok": True, "message": "已开始生成 Qwen-Image-2.1 满血 BF16 大图"})
-            return
-
-        if self.path.startswith("/v1/shell"):
-            cmd = str(payload.get("cmd") or "").strip()
-            if not cmd:
-                self._send_json({"ok": False, "error": "empty cmd"}, status=400)
-                return
-            try:
-                r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=int(payload.get("timeout") or 120))
-                self._send_json({"ok": True, "returncode": r.returncode, "stdout": r.stdout[-16000:], "stderr": r.stderr[-16000:]})
-            except Exception as e:
-                self._send_json({"ok": False, "error": str(e)}, status=500)
-            return
-
-        if "chat/completions" in self.path:
-            reply_txt = (
-                "🎨 当前运行的是【Qwen-Image-2.1 满血 BF16 破限 + 3D 人偶控姿势/精修】图像引擎！\n"
-                "请在下方「01 · 图像与换装」顶部切换至「🎨 Qwen-Image-2.1 满血BF16 · 3D控姿势」直接生图、保脸改图或点选 170 套 3D 姿势库控姿出图！"
-            )
-            self._send_json({
-                "id": "chatcmpl-qwen21-img",
-                "object": "chat.completion",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_txt}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 42, "total_tokens": 52},
-                "timings": {"predicted_per_second": 100.0},
-            })
-            return
-
-        self._send_json({"ok": True})
-
-
-if __name__ == "__main__":
-    threading.Thread(target=_warmup_qwen21_bg, daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", 30000), _QwenImage21Handler)
-    srv.serve_forever()
-'''
-
-
-def _start_qwen_image_21_server_on_30000(download_only: bool = False):
-    """在远端 Colab GPU 实例上部署并启动 Qwen-Image-2.1 满血 BF16 双底模 + Heretic 破限编码器 + 3D控姿势引擎 (端口 30000)"""
-    folder_name = "Qwen-Image-2.1-Uncensored"
-    has_rclone = _has_vm_rclone_drive()
-    fuse_mounted = os.path.ismount("/content/drive/MyDrive") or os.path.ismount("/content/drive")
-    target_dir = os.path.join(DRIVE_MODELS_ROOT, folder_name) if fuse_mounted else os.path.join("/content/local_models", folder_name)
-    os.makedirs(target_dir, exist_ok=True)
-
-    # (dst_rel, hf_repo, hf_rel, approx_bytes)
-    plan = [
-        ("diffusion_models/qwen-image-2.1-step90000-BF16.safetensors", "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized", "qwen-image-2.1-step90000-BF16/diffusion_pytorch_model.safetensors", 14_230_000_000),
-        ("diffusion_models/qwen_image_2.1_bf16.safetensors", "Comfy-Org/Qwen-Image-2.1", "diffusion_models/qwen_image_2.1_bf16.safetensors", 14_230_000_000),
-        ("text_encoders/qwen3vl_8b_bf16_heretic.safetensors", "pottokao/Qwen-Image-2.1-Text-Encoder-Heretic", "qwen3vl_8b_bf16_heretic.safetensors", 17_530_000_000),
-        ("vae/qwen_image_2.1_vae_bf16.safetensors", "Comfy-Org/Qwen-Image-2.1", "vae/qwen_image_2.1_vae_bf16.safetensors", 679_000_000),
-        ("loras/VNCCS_QI2_PoseStudioV1.1.safetensors", "MIUProject/VNCCS_PoseStudio_QI2.1", "VNCCS_QI2_PoseStudioV1.1.safetensors", 159_400_000),
-        ("loras/VNCCS_QI2_PoseStudioV3.safetensors", "MIUProject/VNCCS_PoseStudio_QI2.1", "VNCCS_QI2_PoseStudioV3.safetensors", 159_400_000),
-        ("loras/chatrlabs-omni-lora-v0.1-bf16.safetensors", "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1", "chatrlabs-omni-lora-v0.1-bf16.safetensors", 679_000_000),
-        ("loras/chatrlabs-omni-turbo-8step-fp32.safetensors", "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1", "chatrlabs-omni-turbo-8step-fp32.safetensors", 679_000_000),
-        ("loras/Qwen-Image-2.1-NSFW-Image-Edit.safetensors", "RunningHubAI/rh-qwen-image-2.1-aio-nsfw-lora", "Qwen-Image-2.1 NSFW Image Edit.safetensors", 84_000_000),
-    ]
-
-    needed_new = sum(
-        sz for dst_rel, _, _, sz in plan
-        if not (os.path.isfile(os.path.join(target_dir, dst_rel)) and os.path.getsize(os.path.join(target_dir, dst_rel)) > max(10_000_000, int(sz * 0.88)))
-    )
-    free_nvme = shutil.disk_usage("/content").free
-    if not fuse_mounted and free_nvme < needed_new + 16 * (1024 ** 3):
-        for base_clean in ("/content/local_models", "/content/models"):
-            if not os.path.isdir(base_clean):
-                continue
-            for other_name in sorted(os.listdir(base_clean)):
-                other_p = os.path.join(base_clean, other_name)
-                if os.path.abspath(other_p) == os.path.abspath(target_dir):
-                    continue
-                if os.path.isdir(other_p):
-                    log(f"🧹 [NVMe 防爆盘智能腾挪] 剩余 {free_nvme/(1024**3):.1f} GB，释放未激活缓存 {other_name} (20T云盘已永久保存)...")
-                    shutil.rmtree(other_p, ignore_errors=True)
-                    free_nvme = shutil.disk_usage("/content").free
-                    if free_nvme >= needed_new + 16 * (1024 ** 3):
-                        break
-
-    gdrive_saved_count = _check_rclone_drive_has_model(folder_name) if (has_rclone and not fuse_mounted) else 0
-    st_stage_tag = "云盘极速预热" if gdrive_saved_count > 0 else "HF 下载"
-    if has_rclone and not fuse_mounted and gdrive_saved_count > 0:
-        log(f"☁️ 检测到您的 Google Drive (gdrive:models/{folder_name}) 已保存 {gdrive_saved_count} 个权重文件，优先 16 路并发从您的云盘高速拉取！")
-        _pull_from_rclone_drive_if_exists(folder_name, target_dir)
-
-    batch_total_bytes = sum(x[3] for x in plan)
-    total_gb = batch_total_bytes / (1024 ** 3)
-    cum_done_bytes = 0
-    for idx, (dst_rel, dl_repo, dl_rel, sz) in enumerate(plan, start=1):
-        ep = os.path.join(target_dir, dst_rel)
-        lbl_str = f"{folder_name} 总进度 ({idx}/{len(plan)} · {os.path.basename(dst_rel)})"
-        if os.path.isfile(ep) and os.path.getsize(ep) > max(10_000_000, int(sz * 0.88)):
-            actual_sz = os.path.getsize(ep)
-            cum_done_bytes += actual_sz
-            ov_pct = min(100, cum_done_bytes * 100 // max(1, batch_total_bytes))
-            log(f"  [{st_stage_tag}] {lbl_str}: {ov_pct}% ({cum_done_bytes/(1024**3):.2f}/{total_gb:.2f} GB, 本地缓存复用)")
-            continue
-        log(f"正在 16 线程补拉缺失权重 [{idx}/{len(plan)}] {dst_rel} ({sz/(1024**3):.2f} GB)...")
-        dl_dir_tmp = os.path.join(target_dir, "_dl_tmp")
-        dl_p = fast_parallel_hf_download(
-            dl_repo,
-            dl_rel,
-            dl_dir_tmp,
-            token=HF_TOKEN,
-            num_conn=16,
-            batch_done_bytes=cum_done_bytes,
-            batch_total_bytes=batch_total_bytes,
-            batch_label=lbl_str,
-            stage_tag=st_stage_tag,
-        )
-        os.makedirs(os.path.dirname(ep), exist_ok=True)
-        shutil.move(dl_p, ep)
-        cum_done_bytes += os.path.getsize(ep)
-    shutil.rmtree(os.path.join(target_dir, "_dl_tmp"), ignore_errors=True)
-
-    if has_rclone and not fuse_mounted and gdrive_saved_count < len(plan):
-        _sync_local_to_rclone_drive(target_dir, background=not download_only, remote_folder=folder_name)
-
-    if download_only:
-        log(f"🎉 [仅下载模式] Qwen-Image-2.1 满血 BF16 双底模 + Heretic 破限编码器 + 5 大 LoRA 已永久同步至 Google Drive (gdrive:models/{folder_name})！")
-        return
-
-    if not shutil.which("cloudflared"):
-        log("正在安装 cloudflared 隧道客户端...")
-        subprocess.run(
-            "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
-            "-o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
-            shell=True,
-            check=True,
-        )
-
-    subprocess.run("pkill -9 -f '[l]lama-server|minimax_server\\.py|minimax_t4_server\\.py|longcat_avatar_server\\.py|minimax_image_server\\.py|qwen_image_server\\.py|project-maya/serve/server\\.py|build/maya|maya-vision|/content/app\\.py' || true; fuser -k -9 30000/tcp 2>/dev/null || true", shell=True)
-    time.sleep(1)
-
-    if not os.path.isdir("/content/ComfyUI/.git"):
-        log("正在拉取最新 ComfyUI 主干框架 (原生支持 TextEncodeQwenImage21 满血 BF16 + VNCCS 控姿势)...")
-        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", "/content/ComfyUI"], check=False)
-    else:
-        subprocess.run(["git", "-C", "/content/ComfyUI", "pull", "--ff-only"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    log("正在检查 ComfyUI 运行依赖...")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "/content/ComfyUI/requirements.txt"], check=False)
-
-    with open("/content/guide_preprocessor.py", "w", encoding="utf-8") as gwf:
-        gwf.write(GUIDE_PREPROCESSOR_CODE)
-
-    server_py = "/content/qwen_image_server.py"
-    with open(server_py, "w", encoding="utf-8") as wf:
-        wf.write(QWEN_IMAGE_21_SERVER_CODE)
-
-    env = os.environ.copy()
-    env["QWEN_IMAGE_21_MODEL_DIR"] = target_dir
-    with open("/content/minimax_server.log", "w") as lf:
-        subprocess.Popen(
-            [sys.executable, "-u", server_py],
-            env=env,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
-        )
-
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for _ in range(35):
-        try:
-            with opener.open("http://127.0.0.1:30000/health", timeout=2) as resp:
-                if resp.status == 200:
-                    h_data = json.loads(resp.read().decode("utf-8"))
-                    if h_data.get("engine") == "qwen-image-2.1":
-                        log("[显存装载] Qwen-Image-2.1 (满血BF16·Heretic破限·3D控姿势): 100% (30.2/30.2 GiB 常驻就绪)")
-                        log("✅ Qwen-Image-2.1 满血 BF16 生图/保脸改图/3D人偶控姿势服务已启动 (端口 30000)！")
-                        _ensure_recavsr_service_on_30002()
-                        _ensure_indextts2_service_on_30003()
-                        return
-        except Exception:
-            pass
-        time.sleep(1)
-
-
 RECAVSR_SERVER_CODE = r'''#!/usr/bin/env python3
 import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
@@ -6850,7 +6850,11 @@ def _init_recavsr():
                 time.sleep(2)
         if not (MODEL_DIR / "transformer.safetensors").is_file() and os.path.isfile("/root/.config/rclone/rclone.conf"):
             print("[ReCaVSR] Pulling weights from Google Drive (gdrive:models/ReCaVSR)...", flush=True)
-            subprocess.run(["rclone", "copy", "gdrive:models/ReCaVSR", str(MODEL_DIR), "--transfers=8"], check=False)
+            subprocess.run([
+                "rclone", "copy", "gdrive:models/ReCaVSR", str(MODEL_DIR),
+                "--transfers=16", "--multi-thread-streams=16", "--multi-thread-cutoff=64M",
+                "--buffer-size=64M", "--drive-chunk-size=128M", "--size-only",
+            ], check=False)
         if not (MODEL_DIR / "transformer.safetensors").is_file():
             print("[ReCaVSR] Downloading weights from HuggingFace (kopper/ReCaVSR)...", flush=True)
             from huggingface_hub import snapshot_download
@@ -7305,7 +7309,27 @@ def _ensure_recavsr_service_on_30002():
         log("正在启动 ReCaVSR (Wan2.2-5B) 2K/4K 超分伴随服务 (端口 30002)...")
         if not os.path.isdir("/content/ReCaVSR/.git"):
             subprocess.run(["git", "clone", "--depth", "1", "https://github.com/kopperx/ReCaVSR.git", "/content/ReCaVSR"], check=False)
-        os.makedirs("/content/models/ReCaVSR", exist_ok=True)
+        # 若 /dev/shm 内存盘余量充裕 (>=22 GiB) 且 /content/models/ReCaVSR 尚未落盘，自动软链至 /dev/shm 享 5 GiB/s 极速拉取（~2秒！）
+        rec_dst = "/content/models/ReCaVSR"
+        if os.path.isdir("/dev/shm") and not os.path.isfile(os.path.join(rec_dst, "transformer.safetensors")):
+            try:
+                _try_expand_shm_for_minimax(150)
+                if shutil.disk_usage("/dev/shm").free >= 22 * (1024 ** 3):
+                    rec_shm = "/dev/shm/aux_models/ReCaVSR"
+                    os.makedirs(rec_shm, exist_ok=True)
+                    os.makedirs("/content/models", exist_ok=True)
+                    if os.path.islink(rec_dst):
+                        if os.readlink(rec_dst) != rec_shm:
+                            os.unlink(rec_dst)
+                            os.symlink(rec_shm, rec_dst)
+                    elif os.path.isdir(rec_dst):
+                        shutil.rmtree(rec_dst, ignore_errors=True)
+                        os.symlink(rec_shm, rec_dst)
+                    elif not os.path.exists(rec_dst):
+                        os.symlink(rec_shm, rec_dst)
+            except Exception:
+                pass
+        os.makedirs(rec_dst, exist_ok=True)
         subprocess.run("cp -f /content/ReCaVSR/checkpoints/*.json /content/models/ReCaVSR/ 2>/dev/null || true", shell=True)
         with open("/content/recavsr_server.py", "w", encoding="utf-8") as wf:
             wf.write(RECAVSR_SERVER_CODE)
@@ -7555,7 +7579,11 @@ def _ensure_code_and_weights(sync_blocking: bool = False):
     if (need_main or need_aux) and has_rclone:
         _log("☁️ 正在检查并从 Google Drive (gdrive:models/IndexTTS-2) 极速拉取持久化权重...")
         subprocess.run(
-            ["rclone", "copy", "gdrive:models/IndexTTS-2", str(MODEL_DIR), "--transfers=8"],
+            [
+                "rclone", "copy", "gdrive:models/IndexTTS-2", str(MODEL_DIR),
+                "--transfers=16", "--multi-thread-streams=16", "--multi-thread-cutoff=64M",
+                "--buffer-size=64M", "--drive-chunk-size=128M", "--size-only",
+            ],
             check=False,
         )
         need_main = not (
@@ -8040,6 +8068,25 @@ def _ensure_indextts2_service_on_30003():
         pass
     try:
         log("正在挂载 IndexTTS-2 云端原版语音伴随服务 (端口 30003 · 0 MB 闲置显存)...")
+        tts_dst = "/content/models/IndexTTS-2"
+        if os.path.isdir("/dev/shm") and not os.path.isfile(os.path.join(tts_dst, "gpt.pth")):
+            try:
+                _try_expand_shm_for_minimax(150)
+                if shutil.disk_usage("/dev/shm").free >= 14 * (1024 ** 3):
+                    tts_shm = "/dev/shm/aux_models/IndexTTS-2"
+                    os.makedirs(tts_shm, exist_ok=True)
+                    os.makedirs("/content/models", exist_ok=True)
+                    if os.path.islink(tts_dst):
+                        if os.readlink(tts_dst) != tts_shm:
+                            os.unlink(tts_dst)
+                            os.symlink(tts_shm, tts_dst)
+                    elif os.path.isdir(tts_dst):
+                        shutil.rmtree(tts_dst, ignore_errors=True)
+                        os.symlink(tts_shm, tts_dst)
+                    elif not os.path.exists(tts_dst):
+                        os.symlink(tts_shm, tts_dst)
+            except Exception:
+                pass
         with open("/content/indextts2_server.py", "w", encoding="utf-8") as wf:
             wf.write(INDEXTTS2_SERVER_CODE)
         pkg_dir = _ensure_indextts2_isolated_pkgs()
@@ -8231,14 +8278,25 @@ def _start_glm53_maya_server_on_30000(download_only: bool = False):
     mmproj_path = os.path.join(vision_dir, "mmproj-GLM-5.3-Flash-F16.gguf")
     vocab_path = os.path.join(vision_dir, "GLM-5.3-Flash-vocab.gguf")
 
-    # 1. 若准备启动服务，先释放旧引擎显存/内存盘，再做 236GB NVMe 防爆盘智能腾挪
+    # 1. 若准备启动服务，先释放旧引擎显存/内存盘（保留同款 GLM 内存盘分片以便热复用）
     if not download_only:
         subprocess.run(
             "pkill -9 -f '[l]lama-server|minimax_server\\.py|minimax_t4_server\\.py|longcat_avatar_server\\.py|minimax_image_server\\.py|qwen_image_server\\.py|indextts2_server\\.py|project-maya/serve/server\\.py|build/maya|maya-vision|/content/app\\.py' || true; fuser -k -9 30000/tcp 2>/dev/null || true",
             shell=True,
         )
         if os.path.isdir("/dev/shm/local_models"):
-            shutil.rmtree("/dev/shm/local_models", ignore_errors=True)
+            keep_glm_shm = f"{folder_name}_shm"
+            for _other_s in sorted(os.listdir("/dev/shm/local_models")):
+                if _other_s == keep_glm_shm:
+                    continue
+                _op_s = os.path.join("/dev/shm/local_models", _other_s)
+                try:
+                    if os.path.islink(_op_s) or os.path.isfile(_op_s):
+                        os.unlink(_op_s)
+                    elif os.path.isdir(_op_s):
+                        shutil.rmtree(_op_s, ignore_errors=True)
+                except Exception:
+                    pass
 
     # 2. 安装构建工具与 Python 依赖
     need_apt = not (shutil.which("ninja") and shutil.which("cmake"))
@@ -8379,6 +8437,11 @@ def _start_glm53_maya_server_on_30000(download_only: bool = False):
     if needed_new == 0 and not repo_files:
         needed_new = 160 * (1024 ** 3)
 
+    # 若即将对 GLM-5.3 启用双盘分流，约 76GB 前段分片走 /dev/shm，不占用 /content 空间
+    _glm_ram_gb, _ = _get_host_mem_gb()
+    if _glm_ram_gb >= 140.0 and not download_only:
+        needed_new = max(0, needed_new - 72 * (1024 ** 3))
+
     free_nvme = shutil.disk_usage("/content").free
     safety_margin = 16 * (1024 ** 3)
     if free_nvme < needed_new + safety_margin:
@@ -8399,8 +8462,10 @@ def _start_glm53_maya_server_on_30000(download_only: bool = False):
     expected_core_count = sum(1 for x in plan if x[0].lower().endswith((".safetensors", ".gguf")))
     st_stage_tag = "云盘极速预热" if gdrive_saved_count > 0 else "HF 下载"
     if has_rclone and not fuse_mounted and gdrive_saved_count > 0:
-        log(f"☁️ 检测到您的 Google Drive (gdrive:models/{folder_name}) 已保存 {gdrive_saved_count} 个权重文件，直接优先 16 路并发从您的云盘内网高速拉取！")
-        _pull_from_rclone_drive_if_exists(folder_name, target_dir, excludes=["maya_bin_*.tar.gz", "pack/**"])
+        glm_dual_ok = (not download_only) and _pull_glm53_dual_disk_if_possible(folder_name, target_dir)
+        if not glm_dual_ok:
+            log(f"☁️ 检测到您的 Google Drive (gdrive:models/{folder_name}) 已保存 {gdrive_saved_count} 个权重文件，直接优先 16 路并发从您的云盘内网高速拉取！")
+            _pull_from_rclone_drive_if_exists(folder_name, target_dir, excludes=["maya_bin_*.tar.gz", "pack/**"])
 
     batch_total_bytes = sum(x[4] for x in plan)
     total_gb = batch_total_bytes / (1024 ** 3)
@@ -8876,6 +8941,7 @@ def run_remote_vm_main():
         local_base = "/dev/shm/local_models"
     elif os.path.isdir("/dev/shm"):
         try:
+            _try_expand_shm_for_minimax(150)
             if shutil.disk_usage("/dev/shm").free > 25 * (1024 ** 3):
                 local_base = "/dev/shm/local_models"
         except Exception:
@@ -8923,30 +8989,49 @@ def run_remote_vm_main():
             _start_cloudflare_tunnel_and_print_summary(t_start, drive_model_dir, drive_mounted)
         return
 
-    if MODEL_FOLDER == "Qwen-Image-2.1-Uncensored" or "qwen-image-2.1" in (HF_REPO + " " + MODEL_FOLDER).lower():
-        _start_qwen_image_21_server_on_30000(download_only=DOWNLOAD_ONLY)
-        if not DOWNLOAD_ONLY:
-            _start_cloudflare_tunnel_and_print_summary(t_start, drive_model_dir, drive_mounted)
-        return
-
     is_safetensors_repo = (
         HF_REPO in PRESET_SAFETENSORS_FILES
         or FILE_PATTERN.lower().endswith(".safetensors")
         or ("minimax-h3" in HF_REPO.lower() and "gguf" not in HF_REPO.lower())
-        or ("qwen-image" in HF_REPO.lower())
         or ("z-image" in HF_REPO.lower())
     )
 
     if is_safetensors_repo:
-        # Safetensors 多分片大模型 (如 MiniMax-H3 134GB) 体积远超 /dev/shm 内存盘余量，统一使用 235GB 的 /content/local_models 高速 NVMe 盘中转
-        # MiniMax-H3-Ref2VA 与 MiniMax-H3 (FL2VA) 物理共享 72.4GB 的破限 text_encoder + video_vae + audio_vae + processor！
+        # <= 65 GB 模型优先直入 87GB /dev/shm 内存盘（实测 1.85 GiB/s 极速拉取，25~35 秒就绪）；
+        # 135 GB MiniMax-H3 采用 /dev/shm (62G transformer) + /content (73G 共享底座) 双盘并行分流 + 软链！
         storage_folder = "MiniMax-H3" if is_minimax_ref2va else MODEL_FOLDER
         nvme_model_dir = os.path.join("/content/local_models", storage_folder)
-        target_dir = os.path.join(DRIVE_MODELS_ROOT, storage_folder) if fuse_mounted else nvme_model_dir
+        if fuse_mounted:
+            target_dir = os.path.join(DRIVE_MODELS_ROOT, storage_folder)
+        else:
+            shm_need_bytes = 0
+            if "minimax-h3-image" in HF_REPO.lower() or storage_folder == "MiniMax-H3-Image":
+                shm_need_bytes = 47 * (1024 ** 3)
+            elif "longcat-video-avatar" in HF_REPO.lower() or storage_folder.startswith("LongCat-Video-Avatar"):
+                shm_need_bytes = 62 * (1024 ** 3)
+            elif HF_REPO.lower() == "unsloth/minimax-h3-gguf" or storage_folder == "MiniMax-H3-T4-GGUF":
+                shm_need_bytes = 25 * (1024 ** 3)
+            elif storage_folder != "MiniMax-H3":
+                # 任意其他自定义 safetensors 模型在 150G 内存盘上同样优先直入 /dev/shm 享 4~6 GiB/s 极速通道
+                shm_need_bytes = 64 * (1024 ** 3)
+            nvme_has_cached = (
+                os.path.isdir(nvme_model_dir)
+                and sum(1 for _, _, fs in os.walk(nvme_model_dir) for f in fs if f.lower().endswith((".safetensors", ".gguf"))) >= 2
+            )
+            shm_fast_dir = (
+                _prepare_shm_fast_dir(storage_folder, need_bytes=shm_need_bytes, reserve_bytes=6 * (1024 ** 3))
+                if (shm_need_bytes > 0 and not nvme_has_cached)
+                else None
+            )
+            if shm_fast_dir:
+                target_dir = shm_fast_dir
+                log(f"⚡ [内存盘极速通道] {storage_folder} 直入 /dev/shm 内存盘 ({target_dir})，解锁 1.5~1.9 GiB/s 满速拉取！")
+            else:
+                target_dir = nvme_model_dir
         os.makedirs(target_dir, exist_ok=True)
 
-        # 若 /dev/shm/local_models/<MODEL_FOLDER> 中有之前已下载的完整分片，自动迁移至 NVMe 盘复用并释放 /dev/shm 内存盘空间
-        if os.path.isdir(shm_model_dir) and os.path.abspath(shm_model_dir) != os.path.abspath(target_dir):
+        # 若目标盘是 /content 且 /dev/shm/local_models/<MODEL_FOLDER> 中有旧分片，迁移至 NVMe 并释放 /dev/shm
+        if target_dir.startswith("/content/") and os.path.isdir(shm_model_dir) and os.path.abspath(shm_model_dir) != os.path.abspath(target_dir):
             log(f"正在将 {shm_model_dir} 中已下载的完整分片迁移至 235GB NVMe 高速盘 {target_dir} 并释放 /dev/shm 空间...")
             for r, _, fs in os.walk(shm_model_dir):
                 rel_r = os.path.relpath(r, shm_model_dir)
@@ -9035,12 +9120,20 @@ def run_remote_vm_main():
         log(f"共解析到 {len(resolved_plan)} 个模型文件 (总计约 {total_gb:.2f} GB)，目标目录: {target_dir}")
 
         # 防止三套大型模型 (MiniMax-H3-Image 45GB + LongCat-Avatar 48GB + MiniMax-H3 134GB = 227GB) 同时驻留撑爆 235GB NVMe 盘
-        if not fuse_mounted and os.path.isdir("/content/local_models"):
+        if not fuse_mounted and target_dir.startswith("/content/") and os.path.isdir("/content/local_models"):
             needed_new_bytes = 0
             for rel_fn, _, _, _, sz in resolved_plan:
                 ep = os.path.join(target_dir, rel_fn)
                 if not (os.path.exists(ep) and (sz <= 0 or os.path.getsize(ep) == sz)):
                     needed_new_bytes += max(0, sz)
+            # 若即将对 MiniMax-H3 启用 /dev/shm 分流，62GB transformer（或 150G 全内存盘时全部 135GB）不占用 /content 空间
+            if storage_folder == "MiniMax-H3" and os.path.isdir("/dev/shm"):
+                _shm_tot_chk = shutil.disk_usage("/dev/shm").total
+                _ram_tot_chk, _ = _get_host_mem_gb()
+                if _ram_tot_chk >= 160.0 or _shm_tot_chk >= 142 * (1024 ** 3):
+                    needed_new_bytes = 0
+                elif _shm_tot_chk >= 70 * (1024 ** 3):
+                    needed_new_bytes = max(0, needed_new_bytes - 60 * (1024 ** 3))
             free_nvme = shutil.disk_usage(target_dir).free
             safety_margin = 18 * (1024 ** 3)  # 始终保留至少 18GB NVMe 余量，防止 git clone 或视频写出爆盘
             if free_nvme < needed_new_bytes + safety_margin:
@@ -9057,7 +9150,9 @@ def run_remote_vm_main():
                 # 若同目录下 FL2VA 与 Ref2VA 两个 62GB transformer 无法同时驻留 NVMe，只腾挪未激活的那份 transformer，完整保留 72.4GB 共享无审查编码器与 VAE！
                 if free_nvme < needed_new_bytes + safety_margin and storage_folder == "MiniMax-H3":
                     inactive_tr = os.path.join(target_dir, "FL2VA/transformer" if is_minimax_ref2va else "Ref2VA/transformer")
-                    if os.path.isdir(inactive_tr):
+                    if os.path.islink(inactive_tr):
+                        os.unlink(inactive_tr)
+                    elif os.path.isdir(inactive_tr):
                         log(f"🧹 [NVMe 共享底座腾挪] 保留 72.4 GB 共享破限编码器与 VAE，释放未激活的 {os.path.relpath(inactive_tr, target_dir)} (云盘已永久保存)...")
                         shutil.rmtree(inactive_tr, ignore_errors=True)
         gdrive_pull_count = (
@@ -9069,10 +9164,16 @@ def run_remote_vm_main():
             drive_excludes: List[str] = []
             if storage_folder == "MiniMax-H3":
                 drive_excludes = ["FL2VA/transformer/**"] if is_minimax_ref2va else ["Ref2VA/**"]
-            elif storage_folder == "LongCat-Video-Avatar-1.6":
-                drive_excludes = ["base_model/**"] if "int8" in FILE_PATTERN.lower() else ["base_model_int8/**"]
-            log(f"☁️ 优先直接从您的 Google Drive (gdrive:models/{storage_folder}) 16 路并发拉取已备份权重（缺片才走 HF 自动补齐）...")
-            _pull_from_rclone_drive_if_exists(storage_folder, target_dir, excludes=drive_excludes)
+                active_tr_rel = "Ref2VA/transformer" if is_minimax_ref2va else "FL2VA/transformer"
+                dual_ok = _pull_minimax_dual_disk_if_possible(storage_folder, target_dir, active_tr_rel, drive_excludes)
+                if not dual_ok:
+                    log(f"☁️ 优先直接从您的 Google Drive (gdrive:models/{storage_folder}) 16×16 并发拉取已备份权重（缺片才走 HF 自动补齐）...")
+                    _pull_from_rclone_drive_if_exists(storage_folder, target_dir, excludes=drive_excludes)
+            else:
+                if storage_folder == "LongCat-Video-Avatar-1.6":
+                    drive_excludes = ["base_model/**"] if "int8" in FILE_PATTERN.lower() else ["base_model_int8/**"]
+                log(f"☁️ 优先直接从您的 Google Drive (gdrive:models/{storage_folder}) 16×16 并发拉取已备份权重（缺片才走 HF 自动补齐）...")
+                _pull_from_rclone_drive_if_exists(storage_folder, target_dir, excludes=drive_excludes)
         cum_done_bytes = 0
         st_stage_tag = "云盘极速预热" if gdrive_saved_count > 0 else "HF 下载"
         for idx, (rel_fn, dl_repo, dl_rel_fn, dl_dest_dir, sz) in enumerate(resolved_plan, start=1):
@@ -9202,7 +9303,10 @@ def run_remote_vm_main():
             subprocess.run("pkill -9 -f '[l]lama-server|[r]clone' || true", shell=True)
             if os.path.isdir("/dev/shm/EasyColab_Models") and shutil.disk_usage("/dev/shm").free < 58 * (1024 ** 3):
                 shutil.rmtree("/dev/shm/EasyColab_Models", ignore_errors=True)
-            if shutil.disk_usage("/dev/shm").free < 56 * (1024 ** 3):
+            shm_ready = _prepare_shm_fast_dir(MODEL_FOLDER, need_bytes=56 * (1024 ** 3), reserve_bytes=4 * (1024 ** 3))
+            if shm_ready:
+                local_model_dir = shm_ready
+            elif shutil.disk_usage("/dev/shm").free < 56 * (1024 ** 3):
                 log("提示: /dev/shm 空间不足以容纳整份权重，自动切换至 /content/local_models 高速 NVMe 盘...")
                 local_model_dir = os.path.join("/content/local_models", MODEL_FOLDER)
                 os.makedirs(local_model_dir, exist_ok=True)
@@ -10336,13 +10440,11 @@ def run_local_wizard():
 
     if not args.download_only and saved_cfg.get("tunnel_url"):
         expected_eng = (
-            "qwen-image-2.1" if model_folder == "Qwen-Image-2.1-Uncensored" else (
-                "minimax-h3-image" if model_folder == "MiniMax-H3-Image" else (
-                    "longcat-avatar" if model_folder.startswith("LongCat-Video-Avatar") else (
-                        "minimax-h3-t4" if model_folder == "MiniMax-H3-T4-GGUF" else (
-                            "minimax-h3-ref2va" if model_folder == "MiniMax-H3-Ref2VA" else (
-                                "minimax-h3" if model_folder == "MiniMax-H3" else ""
-                            )
+            "minimax-h3-image" if model_folder == "MiniMax-H3-Image" else (
+                "longcat-avatar" if model_folder.startswith("LongCat-Video-Avatar") else (
+                    "minimax-h3-t4" if model_folder == "MiniMax-H3-T4-GGUF" else (
+                        "minimax-h3-ref2va" if model_folder == "MiniMax-H3-Ref2VA" else (
+                            "minimax-h3" if model_folder == "MiniMax-H3" else ""
                         )
                     )
                 )
@@ -10382,12 +10484,12 @@ def run_local_wizard():
     def _allocate_colab_session(sess_id: str) -> None:
         import random
         target_gpu = (args.gpu or "G4").upper()
-        base_delays = (20, 30, 45, 60, 90)
+        base_delays = (15, 25, 35, 45)
         attempt = 0
         hard_stop_re = re.compile(
             r"Allocation refused|precondition failed|Backend rejected|TooManyAssignmentsError|"
             r"Too Many Requests|Unauthorized|Forbidden|not entitled|no quota|insufficient|"
-            r"invalid_grant|token.*expired|HTTP[^0-9]*(401|403|429)",
+            r"invalid_grant|token.*expired|\bHTTP(?:/[\d.]+)?\s+(?:Error\s+)?(?:401|403|429)\b|\bstatus[_\s:=]+(?:401|403|429)\b",
             re.IGNORECASE,
         )
         while True:
@@ -10413,7 +10515,8 @@ def run_local_wizard():
                     print(f"\n🎉 [抢卡成功] 经过 {attempt} 次尝试，已成功分配到 Google Colab {target_gpu} 实例！", flush=True)
                 return
             clean_err = re.sub(r"\s+", " ", "\n".join(ln for ln in comb_out.splitlines() if not ln.lstrip().startswith(("╭", "│", "╰"))))
-            if hard_stop_re.search(clean_err):
+            clean_err_no_url = re.sub(r"https?://\S+", "", clean_err)
+            if hard_stop_re.search(clean_err_no_url):
                 print(
                     f"\n🛑 [风控保护硬停] Colab 返回权限/配额/会话上限或限流错误，为避免触发风控已立即停止重试。\n"
                     f"   👉 请检查当前账户算力余额、是否已有未释放会话，或切换其他账户后重试！",
@@ -10423,7 +10526,7 @@ def run_local_wizard():
                 sys.exit(2)
             if args.retry_until_ready:
                 base_d = base_delays[min(attempt - 1, len(base_delays) - 1)]
-                wait_s = max(12, base_d + random.randint(-4, 4))
+                wait_s = min(45, max(12, base_d + random.randint(-4, 4)))
                 print(
                     f"\n⏳ [持续抢卡 · 第 {attempt} 次未分配到 {target_gpu}] 当前算力池暂满 (503/拥堵)，{wait_s} 秒后自动退避重试（可随时点击面板「🛑 停止当前任务」取消等待）...",
                     flush=True,

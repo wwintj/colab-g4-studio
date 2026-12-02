@@ -173,8 +173,17 @@ def _format_long_elapsed(sec: float) -> str:
 def _infer_elapsed_sec(fname: str, mtime: float, meta_map: Dict[str, float]) -> float:
     if fname in meta_map and meta_map[fname] > 0:
         return float(meta_map[fname])
-    if "_ReCaVSR_" in fname:
+    is_sr_file = ("_ReCaVSR_" in fname) or bool(re.search(r"_Qwen21_(?:2K|4K)_", fname, re.IGNORECASE))
+    if is_sr_file:
         return 0.0
+    m_dur = re.search(r"_dur(\d+(?:\.\d+)?)s(?:_|\.)", fname)
+    if m_dur:
+        try:
+            v = float(m_dur.group(1))
+            if 0.5 <= v <= 7200.0:
+                return round(v, 1)
+        except Exception:
+            pass
     # 从文件名 minimax_h3_t2va_YYYYMMDD_HHMMSS_seed... 解析 UTC 启动时间戳并与文件落盘 mtime 对比
     m = re.search(r"_(\d{8})_(\d{6})_", fname)
     if m:
@@ -183,40 +192,83 @@ def _infer_elapsed_sec(fname: str, mtime: float, meta_map: Dict[str, float]) -> 
             st = time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
             start_utc = float(calendar.timegm(st))
             diff = mtime - start_utc
-            if 5.0 <= diff <= 7200.0:
+            if 2.0 <= diff <= 7200.0:
                 return round(diff, 1)
         except Exception:
             pass
     return 0.0
 
 
+def _format_file_size_str(nbytes: int) -> str:
+    if nbytes >= 1024 * 1024:
+        return f"{nbytes / (1024 * 1024):.1f}MB"
+    return f"{max(1, int(round(nbytes / 1024.0)))}KB"
+
+
+def _detect_media_tier_and_res(fname: str) -> tuple:
+    is_img = bool(re.search(r"\.(png|jpe?g|webp)$", fname, re.IGNORECASE))
+    res_matches = re.findall(r"(\d{3,4})x(\d{3,4})", fname, re.IGNORECASE)
+    res_label = ""
+    max_side = 0
+    if res_matches:
+        w_s, h_s = res_matches[-1]
+        res_label = f"{w_s}×{h_s}"
+        try:
+            max_side = max(int(w_s), int(h_s))
+        except Exception:
+            max_side = 0
+    m_sr = re.search(r"_(?:ReCaVSR|Qwen21)_(2K|4K|1080P)_", fname, re.IGNORECASE)
+    if m_sr:
+        t = m_sr.group(1).upper()
+        kind = "upscaled_4k" if t == "4K" else ("upscaled_2k" if t == "2K" else "upscaled_hd")
+        return t, kind, res_label
+    if is_img:
+        if max_side >= 3200:
+            return "4K原图", "orig_4k", res_label
+        if max_side >= 2048:
+            return "2K原图", "orig_2k", res_label
+        return "原图", "orig", res_label
+    if max_side >= 3200:
+        return "4K原片", "orig_4k", res_label
+    if max_side >= 2048:
+        return "2K原片", "orig_2k", res_label
+    return "原片", "orig", res_label
+
+
 def _abbreviate_filename(fname: str) -> str:
-    m_sr = re.search(r"_ReCaVSR_([^_]+)_", fname)
-    sr_tag = f"[{m_sr.group(1)}] " if m_sr else ("🧬" if "_H3FaceFix" in fname else "")
+    face_tag = "🧬" if "_H3FaceFix" in fname else ""
     m_seed = re.search(r"seed(\d+)", fname)
     tail_id = f"#{m_seed.group(1)[-4:]}" if m_seed else ""
     if not tail_id:
         m_ts = re.search(r"_(\d{6})(?:_|\.)", fname)
         tail_id = f"#{m_ts.group(1)[-4:]}" if m_ts else ""
     low = fname.lower()
+    if low.startswith("qwen_image_21_t2i"):
+        return f"{face_tag}Qwen生图 {tail_id}".strip()
+    if low.startswith("qwen_image_21_edit"):
+        return f"{face_tag}Qwen改图 {tail_id}".strip()
+    if low.startswith("qwen_image_21_pose"):
+        return f"{face_tag}Qwen控姿 {tail_id}".strip()
     if low.startswith("minimax_h3_image_edit"):
-        return f"{sr_tag}角色合成 {tail_id}".strip()
+        return f"{face_tag}角色合成 {tail_id}".strip()
     if low.startswith("minimax_h3_image_t2i"):
-        return f"{sr_tag}4K写真 {tail_id}".strip()
+        return f"{face_tag}H3写真 {tail_id}".strip()
     if low.startswith("biometric_faceswap"):
-        return f"{sr_tag}极速换脸 {tail_id}".strip()
+        return f"{face_tag}极速换脸 {tail_id}".strip()
+    if low.startswith("minimax_h3_ref2va"):
+        return f"{face_tag}动作迁移 {tail_id}".strip()
     if low.startswith("minimax_h3_fl2va"):
-        return f"{sr_tag}首尾帧视频 {tail_id}".strip()
+        return f"{face_tag}首尾帧视频 {tail_id}".strip()
     if low.startswith("minimax_h3_t2va"):
-        return f"{sr_tag}文生视频 {tail_id}".strip()
+        return f"{face_tag}文生视频 {tail_id}".strip()
     if low.startswith("longcat") or "avatar" in low:
-        return f"{sr_tag}数字人视频 {tail_id}".strip()
+        return f"{face_tag}数字人视频 {tail_id}".strip()
     if low.startswith("drama_workflow") or "drama" in low:
-        return f"{sr_tag}短剧成片 {tail_id}".strip()
+        return f"{face_tag}短剧成片 {tail_id}".strip()
     if len(fname) <= 16:
-        return sr_tag + fname
-    base = re.sub(r"_ReCaVSR_.*$", ".mp4", fname)
-    return f"{sr_tag}{base[:7]}..{base[-6:]}"
+        return face_tag + fname
+    base = re.sub(r"_(?:ReCaVSR|Qwen21)_.*$", Path(fname).suffix or ".mp4", fname)
+    return f"{face_tag}{base[:7]}..{base[-6:]}"
 
 
 def _list_local_easycolab_videos() -> List[Dict[str, Any]]:
@@ -258,23 +310,32 @@ def _list_local_easycolab_videos() -> List[Dict[str, Any]]:
             try:
                 st = p.stat()
                 ctime = float(getattr(st, "st_birthtime", st.st_mtime) or st.st_mtime)
-                mtime = float(st.st_mtime)
-                sz_mb = round(st.st_size / (1024 * 1024), 1)
+                sz_bytes = int(st.st_size)
+                sz_mb = round(sz_bytes / (1024 * 1024), 2)
+                size_str = _format_file_size_str(sz_bytes)
             except Exception:
                 continue
             lt = time.localtime(ctime)
             date_str = f"{lt.tm_mon:02d}-{lt.tm_mday:02d} {lt.tm_hour:02d}:{lt.tm_min:02d}"
             el_sec = _infer_elapsed_sec(p.name, ctime, meta_map)
+            q_tier, q_kind, res_lbl = _detect_media_tier_and_res(p.name)
+            el_short = _format_short_elapsed(el_sec) if el_sec > 0 else ""
             items.append({
                 "name": p.name,
                 "short_name": _abbreviate_filename(p.name),
                 "path": str(p),
                 "mtime": ctime,
                 "date_str": date_str,
+                "size_bytes": sz_bytes,
                 "size_mb": sz_mb,
+                "size_str": size_str,
+                "quality_tier": q_tier,
+                "quality_kind": q_kind,
+                "res_label": res_lbl,
                 "elapsed_sec": el_sec,
-                "elapsed_short": _format_short_elapsed(el_sec) if el_sec > 0 else f"{sz_mb}MB",
-                "elapsed_long": _format_long_elapsed(el_sec) if el_sec > 0 else f"文件大小 {sz_mb} MB",
+                "elapsed_time_short": el_short,
+                "elapsed_short": el_short if el_short else size_str,
+                "elapsed_long": _format_long_elapsed(el_sec) if el_sec > 0 else f"文件大小 {size_str}",
             })
     items.sort(key=lambda x: x["mtime"], reverse=True)
     return items
@@ -422,7 +483,7 @@ def _compute_video_timing_from_logs(pct_val: int) -> Dict[str, int]:
     start_ts = 0.0
     for i in range(len(lines) - 1, -1, -1):
         ln = lines[i]
-        if "[提交视频生成任务]" in ln or "[提交 4K 写真/换装任务]" in ln or "[提交白模/动作迁移任务" in ln:
+        if "[提交视频生成任务]" in ln or "[提交 4K 写真/换装任务]" in ln or "[提交白模/动作迁移任务" in ln or "[提交图片精绘超分任务]" in ln:
             m_t = re.match(r"^\[(\d{2}:\d{2}:\d{2})\]", ln)
             start_ts = _parse_log_hms_to_epoch(m_t.group(1), now_ts) if m_t else now_ts
             start_idx = i
@@ -541,14 +602,50 @@ def _get_gdrive_monthly_output_dir(subdir: str = "", ts_epoch: Optional[float] =
     return f"gdrive:{GDRIVE_OUTPUT_ROOT}/{ym}"
 
 
+def _compute_local_media_sig() -> str:
+    """轻量计算本地输出目录媒体指纹（<0.2ms），让前端在 2 秒内自动感知新图/新视频落盘并刷新展示"""
+    try:
+        cnt = 0
+        top_mtime = 0.0
+        top_name = ""
+        if LOCAL_MOVIES_DIR.is_dir():
+            for ent in os.scandir(LOCAL_MOVIES_DIR):
+                if not ent.is_file():
+                    continue
+                nm = ent.name
+                if nm.startswith(".") or not nm.lower().endswith((".mp4", ".jpg", ".jpeg", ".png", ".webp")):
+                    continue
+                try:
+                    st = ent.stat()
+                except Exception:
+                    continue
+                if st.st_size < 1024:
+                    continue
+                cnt += 1
+                if st.st_mtime >= top_mtime:
+                    top_mtime = st.st_mtime
+                    top_name = nm
+        return f"{LOCAL_MOVIES_DIR}|{cnt}|{top_name}|{int(top_mtime * 10)}"
+    except Exception:
+        return ""
+
+
+def _find_rclone_bin() -> Optional[Path]:
+    cand = BASE_DIR / ".venv" / "bin" / "rclone"
+    if cand.is_file():
+        return cand
+    found = shutil.which("rclone")
+    return Path(found) if found else None
+
+
 def _sync_output_to_gdrive_monthly(local_path: Path, subdir: Optional[str] = None, quiet: bool = False):
     """后台将本地生成的视频/图片分类归档至 Google Drive 的 pro6000-output/YYYY.MM/(videos|images|temp)/（自动建目录且同文件去重）"""
     p = Path(local_path)
     if not (p.is_file() and p.stat().st_size > 1024):
         return
-    rclone_bin = BASE_DIR / ".venv" / "bin" / "rclone"
+    rclone_bin = _find_rclone_bin()
     rclone_conf = BASE_DIR / ".gdrive_rclone.conf"
-    if not (rclone_bin.exists() and rclone_conf.exists()):
+    if not (rclone_bin and rclone_conf.exists()):
         return
 
     target_sub = str(subdir or "").strip().lower()
@@ -724,9 +821,9 @@ def _download_remote_video_to_local(fname: str, elapsed_s: float = 0.0, drive_su
                 # 2. 若远端旧进程尚未启用 206 Range，且文件较大 (>5MB)，同时启动 Google Drive rclone 8线程极速通道竞速
                 rclone_won = threading.Event()
                 tmp_rc_path = LOCAL_MOVIES_DIR / (safe_name + ".rclone.part")
-                rclone_bin = BASE_DIR / ".venv" / "bin" / "rclone"
+                rclone_bin = _find_rclone_bin()
                 rclone_conf = BASE_DIR / ".gdrive_rclone.conf"
-                if tot_bytes > 5 * 1024 * 1024 and rclone_bin.exists() and rclone_conf.exists():
+                if tot_bytes > 5 * 1024 * 1024 and rclone_bin and rclone_conf.exists():
                     def _race_rclone():
                         time.sleep(1.2)
                         if rclone_won.is_set():
@@ -1321,8 +1418,10 @@ _GDRIVE_REFRESHING = False
 def _refresh_gdrive_cache_worker():
     global _GDRIVE_REFRESHING
     try:
-        rclone_bin = BASE_DIR / ".venv" / "bin" / "rclone"
+        rclone_bin = _find_rclone_bin()
         rclone_conf = BASE_DIR / ".gdrive_rclone.conf"
+        if not rclone_bin or not rclone_conf.exists():
+            return
         res: Dict[str, Any] = {"bound": True, "quota": None, "drive_folders": []}
         try:
             about_out = subprocess.check_output(
@@ -1388,9 +1487,9 @@ def _refresh_gdrive_cache_worker():
 def _query_local_gdrive_info(force: bool = False) -> Dict[str, Any]:
     """利用本机永久授权的 .gdrive_rclone.conf 异步查询 Google Drive 真实容量与 MyDrive/models 目录（即使 G4 关机也能实时查看）"""
     global _GDRIVE_REFRESHING
-    rclone_bin = BASE_DIR / ".venv" / "bin" / "rclone"
+    rclone_bin = _find_rclone_bin()
     rclone_conf = BASE_DIR / ".gdrive_rclone.conf"
-    if not rclone_bin.exists() or not rclone_conf.exists():
+    if not rclone_bin or not rclone_conf.exists():
         return {"bound": False}
 
     now = time.time()
@@ -1881,7 +1980,14 @@ def _start_deploy_log_tailer(pid: int, proc: Optional[subprocess.Popen] = None, 
                         _DEPLOY_STATE["exit_code"] = exit_rc
                     elif _DEPLOY_STATE.get("exit_code") is None:
                         full_tail = "\n".join(_DEPLOY_STATE["logs"][-20:])
-                        _DEPLOY_STATE["exit_code"] = 0 if "DEPLOYMENT SUCCESSFUL" in full_tail else 0
+                        if "DEPLOYMENT SUCCESSFUL" in full_tail or "仅下载模式" in full_tail:
+                            _DEPLOY_STATE["exit_code"] = 0
+                        elif "[GPU_ALLOC_FAILED:" in full_tail or "[风控保护硬停]" in full_tail:
+                            _DEPLOY_STATE["exit_code"] = 2
+                        elif "Traceback" in full_tail or "❌" in full_tail:
+                            _DEPLOY_STATE["exit_code"] = 1
+                        else:
+                            _DEPLOY_STATE["exit_code"] = 0
                     _DEPLOY_STATE["running"] = False
                     _DEPLOY_STATE["pid"] = None
                     _LAST_METRICS_CACHE["timestamp"] = 0.0
@@ -1946,7 +2052,7 @@ def _is_active_llama_llm_cfg(cfg: Dict[str, Any]) -> bool:
     combo = f"{mf} {mid}".strip()
     if not combo:
         return False
-    if any(k in combo for k in ("minimax-h3", "qwen-image-2.1", "longcat", "recavsr", "indextts")):
+    if any(k in combo for k in ("minimax-h3", "longcat", "recavsr", "indextts")):
         return False
     return True
 
@@ -1959,8 +2065,6 @@ def _fetch_remote_server_log_fallback(max_lines: int = 30, active_hint: str = ""
         order = ("maya_server.log", "llama_server.log", "minimax_server.log", "minimax_image_server.log")
     elif "indextts" in hint_low:
         order = ("indextts2_server.log", "minimax_server.log", "longcat_avatar_server.log", "llama_server.log")
-    elif "qwen-image-2.1" in hint_low:
-        order = ("minimax_server.log", "minimax_image_server.log", "llama_server.log", "longcat_avatar_server.log")
     elif "minimax-h3-image" in hint_low:
         order = ("minimax_image_server.log", "minimax_server.log", "llama_server.log", "longcat_avatar_server.log")
     elif "longcat" in hint_low:
@@ -2258,7 +2362,6 @@ def _start_deploy_background(repo: str, folder: str, pattern: str, ctx: int, gpu
         "MiniMax-H3",
         "MiniMax-H3-Ref2VA",
         "MiniMax-H3-Image",
-        "Qwen-Image-2.1-Uncensored",
     }
     auto_switched_note = ""
     gpu = (gpu or "G4").upper()
@@ -2596,7 +2699,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-family: "SF Mono", Menlo, monospace;
     font-size: 12px;
     color: #cbd5e1;
+    height: 280px;
     max-height: 280px;
+    box-sizing: border-box;
     overflow-y: auto;
     white-space: pre-wrap;
     word-break: break-all;
@@ -2912,14 +3017,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span id="sessionBadge" class="badge offline">⚪ 已关机 · 0.00 CU/h</span>
     </h1>
   </div>
-  <div class="btn-group" style="align-items:center;gap:8px;flex-wrap:nowrap;">
-    <button class="btn-outline" onclick="openAccountModal()" id="btnAccountSwitch" title="切换或管理 Google Colab 算力账户" style="height:32px;padding:0 12px;border-radius:8px;border-color:rgba(59,130,246,0.5);color:#93c5fd;font-size:12.5px;font-weight:700;">👤 <span id="headerAccountLabel">账户</span> ▾</button>
-    <button class="btn-outline" onclick="openTgBotModal()" id="btnOpenTgModal" title="配置 24×7 Telegram 遥控机器人（支持本地 telegram-bot-api 2GB 无损直发、开关机/抢卡通知与成品自动推送）" style="height:32px;padding:0 11px;border-radius:8px;border-color:rgba(56,189,248,0.55);background:rgba(14,165,233,0.14);color:#7dd3fc;font-size:12.5px;font-weight:700;white-space:nowrap;">🤖 <span id="headerTgDot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#64748b;margin-right:2px;vertical-align:middle;"></span>TG</button>
-    <button class="btn-outline" onclick="openApiConfigModal()" id="btnOpenApiModal" title="查看并复制 OpenAI 兼容 API 接入参数 (本机永久固定 URL / 公网 Tunnel URL / API Key / Model ID)" style="height:32px;padding:0 12px;border-radius:8px;border-color:rgba(168,85,247,0.55);background:rgba(168,85,247,0.14);color:#e9d5ff;font-size:12.5px;font-weight:700;">🔗 API</button>
-    <button class="btn-outline" onclick="togglePageWidthMode()" id="btnPageWidthToggle" title="一键切换全屏自适应宽度 / 1200px 居中显示（自动记住偏好）" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(56,189,248,0.5);background:rgba(56,189,248,0.12);color:#7dd3fc;font-size:12px;font-weight:700;white-space:nowrap;">⤢ 全屏</button>
-    <button class="btn-outline" onclick="refreshStatus(true)" id="btnRefresh" style="height:32px;width:92px;padding:0;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;">🔄 刷新</button>
-    <button class="btn-success" onclick="openBootModal()" id="btnQuickStart" style="height:32px;width:96px;padding:0;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;transition:box-shadow 0.2s,transform 0.2s;">▶️ 一键开机</button>
-    <button class="btn-danger" onclick="stopColab()" id="btnStop" disabled style="height:32px;width:92px;padding:0;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;background:#334155;border:1px solid #475569;color:#94a3b8;opacity:0.72;cursor:not-allowed;">⚪ 已关机</button>
+  <div class="btn-group" style="align-items:center;gap:6px;flex-wrap:nowrap;">
+    <button class="btn-outline" onclick="openAiBrainModal()" id="btnOpenAiBrainModal" title="打开无审查旗舰大脑（提示词扩写 / 看图反推 &amp; 对话）" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(16,185,129,0.55);background:rgba(16,185,129,0.14);color:#6ee7b7;font-size:12.5px;font-weight:700;white-space:nowrap;">🧠 <span id="headerBrainDot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#64748b;margin-right:2px;vertical-align:middle;"></span>AI大脑</button>
+    <button class="btn-outline" onclick="openModelManagerModal()" id="btnOpenModelMgrModal" title="打开模型管理（一键切换 RTX 6000 96GB 模型、云盘权重与自定义 HuggingFace 模型）" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.14);color:#fde68a;font-size:12.5px;font-weight:700;white-space:nowrap;">📦 模型管理</button>
+    <button class="btn-outline" onclick="openAccountModal()" id="btnAccountSwitch" title="切换或管理 Google Colab 算力账户" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(59,130,246,0.5);color:#93c5fd;font-size:12.5px;font-weight:700;white-space:nowrap;">👤 <span id="headerAccountLabel">账户</span> ▾</button>
+    <button class="btn-outline" onclick="openTgBotModal()" id="btnOpenTgModal" title="配置 24×7 Telegram 遥控机器人（支持本地 telegram-bot-api 2GB 无损直发、开关机/抢卡通知与成品自动推送）" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(56,189,248,0.55);background:rgba(14,165,233,0.14);color:#7dd3fc;font-size:12.5px;font-weight:700;white-space:nowrap;">🤖 <span id="headerTgDot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#64748b;margin-right:2px;vertical-align:middle;"></span>TG</button>
+    <button class="btn-outline" onclick="openApiConfigModal()" id="btnOpenApiModal" title="查看并复制 OpenAI 兼容 API 接入参数 (本机永久固定 URL / 公网 Tunnel URL / API Key / Model ID)" style="height:32px;padding:0 10px;border-radius:8px;border-color:rgba(168,85,247,0.55);background:rgba(168,85,247,0.14);color:#e9d5ff;font-size:12.5px;font-weight:700;white-space:nowrap;">🔗 API</button>
+    <button class="btn-outline" onclick="togglePageWidthMode()" id="btnPageWidthToggle" title="一键切换全屏自适应宽度 / 1200px 居中显示（自动记住偏好）" style="height:32px;padding:0 9px;border-radius:8px;border-color:rgba(56,189,248,0.5);background:rgba(56,189,248,0.12);color:#7dd3fc;font-size:12px;font-weight:700;white-space:nowrap;">⤢ 全屏</button>
+    <button class="btn-outline" onclick="refreshStatus(true)" id="btnRefresh" style="height:32px;padding:0 11px;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;">🔄 刷新</button>
+    <button class="btn-success" onclick="openBootModal()" id="btnQuickStart" style="height:32px;padding:0 12px;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;transition:box-shadow 0.2s,transform 0.2s;">▶️ 一键开机</button>
+    <button class="btn-danger" onclick="stopColab()" id="btnStop" disabled style="height:32px;padding:0 11px;justify-content:center;border-radius:8px;font-size:12.5px;font-weight:700;white-space:nowrap;background:#334155;border:1px solid #475569;color:#94a3b8;opacity:0.72;cursor:not-allowed;">⚪ 已关机</button>
   </div>
 </header>
 <script>
@@ -3583,13 +3690,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;padding:8px 10px;border-radius:9px;background:#0f172a;border:1px solid var(--border);min-width:0;overflow:hidden;">
       <span style="font-size:12px;font-weight:700;color:#94a3b8;white-space:nowrap;flex-shrink:0;">📦 开机加载模型</span>
       <select id="bootModelSelect" onchange="onBootModelSelectChange(this.value)" style="flex:1 1 0;min-width:0;width:0;max-width:100%;height:28px;padding:0 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:12.5px;font-weight:700;cursor:pointer;overflow:hidden;text-overflow:ellipsis;">
-        <option value="MiniMax-H3-Image">📸 [卡片01 · 4K生图/换装] MiniMax-H3-Image (45 GB · 开机最快)</option>
-        <option value="Qwen-Image-2.1-Uncensored">🎨 [卡片01 · 满血BF16/3D控姿] Qwen-Image-2.1 无审查 (45 GB · G4/H100/A100通吃)</option>
-        <option value="MiniMax-H3">🎬 [卡片02/03 · 文生/首尾帧] MiniMax-H3 FL2VA (134 GB · 无审查)</option>
-        <option value="MiniMax-H3-Ref2VA">🕺 [卡片06 · 白模/动作迁移] MiniMax-H3 Ref2VA (无审查)</option>
-        <option value="LongCat-Video-Avatar-1.6">🎭 [卡片04 · 数字人说话] LongCat-Avatar-1.6 (59 GB)</option>
         <option value="Huihui-Qwen3.8-27B-abliterated-GGUF">🧠 [写提示词 · 快启] Qwen3.8-27B 无审查对话 (53 GB)</option>
         <option value="GLM-5.3-Flash-4.05bpw">⚡ [旗舰大脑 · 写词/看图/Claude] GLM-5.3-Flash 321B (154 GB)</option>
+        <option value="MiniMax-H3-Image">📸 [卡片01 · 4K生图/换装] MiniMax-H3-Image (45 GB · 开机最快)</option>
+        <option value="MiniMax-H3">🎬 [卡片02/03 · 文生/首尾帧] MiniMax-H3 FL2VA (134 GB · 无审查)</option>
+        <option value="LongCat-Video-Avatar-1.6">🎭 [卡片04 · 数字人说话] LongCat-Avatar-1.6 (59 GB)</option>
+        <option value="MiniMax-H3-Ref2VA">🕺 [卡片06 · 白模/动作迁移] MiniMax-H3 Ref2VA (无审查)</option>
         <option value="CURRENT">⚙️ 保持当前模型管理中已选模型</option>
       </select>
     </div>
@@ -3633,7 +3739,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- 持续抢卡直到开到为止 开关 -->
     <label style="display:flex;align-items:center;gap:8px;padding:9px 12px;margin-bottom:14px;border-radius:9px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.42);color:#fde68a;font-size:12px;font-weight:700;cursor:pointer;user-select:none;">
       <input type="checkbox" id="chkBootRetryUntilReady" style="width:15px;height:15px;accent-color:#f59e0b;cursor:pointer;margin:0;flex-shrink:0;">
-      <span>🔁 开不到就一直重试（每 12~18 秒自动蹲守抢卡，直到成功开机为止 · 随时可点「停止当前任务」取消）</span>
+      <span>🔁 开不到就一直重试（15~45 秒智能退避蹲守抢卡，直到成功开机为止 · 随时可点「关机」取消）</span>
     </label>
 
     <!-- 底部操作按钮 -->
@@ -3891,11 +3997,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="grid-2" style="align-items:stretch;">
-  <div class="card" style="display:flex;flex-direction:column;">
-    <h2 style="margin-bottom:10px;">
-      <span id="llmChatCardTitle">🧠 无审查旗舰大脑 · 提示词扩写 / 看图反推 &amp; 对话</span>
-      <span id="llamaBadge" class="badge offline" style="font-size:11px">⚪ 推理引擎已关机</span>
+<!-- 无审查旗舰大脑弹窗 (点击顶部「🧠 AI大脑」按钮弹出) -->
+<div id="aiBrainModal" onclick="if(event.target===this)closeAiBrainModal()" style="display:none;position:fixed;inset:0;z-index:9980;background:rgba(2,6,23,0.78);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:20px;">
+  <div class="card" style="width:100%;max-width:860px;height:min(78vh,680px);margin:0;display:flex;flex-direction:column;border:1px solid rgba(16,185,129,0.48);box-shadow:0 24px 60px rgba(0,0,0,0.78);">
+    <h2 style="margin-bottom:10px;gap:10px;">
+      <span id="llmChatCardTitle" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🧠 无审查旗舰大脑 · 提示词扩写 / 看图反推 &amp; 对话</span>
+      <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
+        <span id="llamaBadge" class="badge offline" style="font-size:11px">⚪ 推理引擎已关机</span>
+        <button type="button" onclick="closeAiBrainModal()" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;white-space:nowrap;cursor:pointer;">✕ 关闭</button>
+      </span>
     </h2>
 
     <div style="flex:1;position:relative;min-height:380px;">
@@ -3912,25 +4022,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </span>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:nowrap;">
-            <button class="btn-primary" style="padding:5px 11px;font-size:12px;white-space:nowrap;" onclick="sendTestChat(true)" id="btnExpand4">✨ 生成四项提示词并填入下方</button>
-            <button class="btn-outline" style="padding:5px 10px;font-size:12px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()">📋 重新填入下方四框</button>
+            <button class="btn-primary" style="padding:5px 11px;font-size:12px;white-space:nowrap;" onclick="sendTestChat(true)" id="btnExpand4">✨ 生成四项提示词并填入工作台</button>
+            <button class="btn-outline" style="padding:5px 10px;font-size:12px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()">📋 填入工作台并关闭</button>
             <button class="btn-outline" style="padding:5px 10px;font-size:12px;border-color:rgba(56,189,248,0.65);color:#bae6fd;background:rgba(14,165,233,0.14);white-space:nowrap;" onclick="openFreeChatModal()" id="btnChat" title="打开独立多轮连续对话窗口（支持流式输出、看图与无限追问）">💬 普通对话</button>
           </div>
         </div>
         <textarea id="chatPrompt" rows="5" placeholder="用中文写视频想法，或点「🖼️ 附图反推」/ 直接 ⌘V 粘贴参考图让 GLM-5.3-Flash (321B) / Qwen3.8 自动反推并扩写四项提示词..." style="flex:1.15 1 0;min-height:110px;width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:#f8fafc;font-size:13px;line-height:1.5;resize:vertical;"></textarea>
-        <div class="chat-out" id="chatOutput" style="flex:1 1 0;min-height:120px;max-height:none;overflow-y:auto;font-size:12px;line-height:1.55;margin-top:10px;">输入想法或贴参考图后点击「✨ 生成四项提示词并填入下方」，当前大脑（GLM-5.3-Flash 321B / Qwen3.8-27B）会自动生成【主体画面 / 环境音效 / 背景音乐 / 反向排除项】并填入下方四个框！</div>
+        <div class="chat-out" id="chatOutput" style="flex:1 1 0;min-height:120px;max-height:none;overflow-y:auto;font-size:12px;line-height:1.55;margin-top:10px;">输入想法或贴参考图后点击「✨ 生成四项提示词并填入工作台」，当前大脑（GLM-5.3-Flash 321B / Qwen3.8-27B）会自动生成【主体画面 / 环境音效 / 背景音乐 / 反向排除项】并同步填入工作台！</div>
       </div>
     </div>
   </div>
+</div>
 
-  <div class="card" id="modelManagerCard" style="display:flex;flex-direction:column;position:relative;">
+<!-- 模型管理弹窗 (点击顶部「📦 模型管理」按钮弹出) -->
+<div id="modelManagerModal" onclick="if(event.target===this)closeModelManagerModal()" style="display:none;position:fixed;inset:0;z-index:9980;background:rgba(2,6,23,0.78);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:20px;">
+  <div class="card" id="modelManagerCard" style="width:100%;max-width:860px;max-height:90vh;overflow-y:auto;margin:0;display:flex;flex-direction:column;position:relative;border:1px solid rgba(245,158,11,0.48);box-shadow:0 24px 60px rgba(0,0,0,0.78);">
     <h2 style="margin-bottom:10px;white-space:nowrap;">
       <span style="display:inline-flex;align-items:center;gap:8px;">
         <span>📦 模型管理</span>
-        <span id="modelLockBadge" onclick="notifyMachineLocked()" style="display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(245,158,11,0.45);cursor:pointer;transition:all 0.2s;" title="防误触安全锁：只有点击顶部「▶️ 一键开机」启动机器后，才可切换或加载各种模型">🔒 已上锁 · 需先点「▶️ 一键开机」</span>
+        <span id="modelLockBadge" data-allow-when-locked="1" onclick="notifyMachineLocked()" style="display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(245,158,11,0.45);cursor:pointer;transition:all 0.2s;" title="防误触安全锁：只有点击顶部「▶️ 一键开机」启动机器后，才可切换或加载各种模型">🔒 已上锁 · 需先点「▶️ 一键开机」</span>
       </span>
-      <div style="display:inline-flex;gap:6px;flex-shrink:0;">
+      <div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
         <button type="button" id="tabPresetG4" onclick="switchPresetTierTab('g4')" style="padding:4px 12px;font-size:11.5px;font-weight:700;border-radius:999px;border:1px solid #3b82f6;background:rgba(59,130,246,0.22);color:#93c5fd;cursor:pointer;white-space:nowrap;">🔥 RTX 6000 (96GB)</button>
+        <button type="button" data-allow-when-locked="1" onclick="closeModelManagerModal()" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;white-space:nowrap;cursor:pointer;">✕ 关闭</button>
       </div>
     </h2>
     <div id="machineLockToast" style="display:none;margin-bottom:8px;padding:7px 11px;border-radius:8px;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.55);color:#fde68a;font-size:12px;font-weight:700;line-height:1.4;">
@@ -3972,14 +4086,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="preset-check" style="color:#3b82f6;font-weight:700;display:none;flex-shrink:0;">✔</span>
       </div>
 
-      <div class="folder-tag preset-card" id="preset_qwen_image_21" onclick="selectPresetModel('preset_qwen_image_21', 'chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized', 'Qwen-Image-2.1-Uncensored', '*.safetensors')" style="margin:0;padding:8px 10px;justify-content:space-between;min-width:0;">
-        <div style="min-width:0;">
-          <div style="font-weight:700;color:#7dd3fc;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🎨 Qwen-Image-2.1 (BF16破限)</div>
-          <div style="color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">双BF16 + Heretic + 3D控姿势 · 45 GB</div>
-        </div>
-        <span class="preset-check" style="color:#38bdf8;font-weight:700;display:none;flex-shrink:0;">✔</span>
-      </div>
-
       <div class="folder-tag preset-card" id="preset_longcat_avatar" onclick="selectPresetModel('preset_longcat_avatar', 'meituan-longcat/LongCat-Video-Avatar-1.6', 'LongCat-Video-Avatar-1.6', 'base_model/*.safetensors')" style="margin:0;padding:8px 10px;justify-content:space-between;min-width:0;">
         <div style="min-width:0;">
           <div style="font-weight:700;color:#f8fafc;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🎭 LongCat-Video-Avatar-1.6</div>
@@ -4004,10 +4110,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="preset-check" style="color:#a855f7;font-weight:700;display:none;flex-shrink:0;">✔</span>
       </div>
 
-      <div class="folder-tag preset-card" id="preset_g4_recavsr" onclick="selectPresetModel('preset_g4_recavsr', 'Decorator/ReCaVSR', 'ReCaVSR', '*.pth')" style="margin:0;padding:8px 10px;justify-content:space-between;min-width:0;grid-column:span 2;">
+      <div class="folder-tag preset-card" id="preset_g4_recavsr" onclick="selectPresetModel('preset_g4_recavsr', 'Decorator/ReCaVSR', 'ReCaVSR', '*.pth')" style="margin:0;padding:8px 10px;justify-content:space-between;min-width:0;">
         <div style="min-width:0;">
-          <div style="font-weight:700;color:#6ee7b7;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">✨ ReCaVSR (2K/4K 视频超分 · 配套后台副引擎)</div>
-          <div style="color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Wan2.2-5B 单步流式超分 · 10.1 GB (随主引擎按需后台启动)</div>
+          <div style="font-weight:700;color:#6ee7b7;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">✨ ReCaVSR (2K/4K 视频超分)</div>
+          <div style="color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Wan2.2-5B 单步流式超分 · 10.1 GB</div>
         </div>
         <span class="preset-check" style="color:#10b981;font-weight:700;display:none;flex-shrink:0;">✔</span>
       </div>
@@ -4060,6 +4166,207 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 🤖 自动批量挂机出图弹窗 (点击四宫格「🤖 自动挂机」按钮弹出) -->
+<div id="autoBatchModal" onclick="if(event.target===this)closeAutoBatchModal()" style="display:none;position:fixed;inset:0;z-index:9985;background:rgba(2,6,23,0.82);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:18px;">
+  <div class="card" style="width:100%;max-width:940px;max-height:92vh;overflow-y:auto;margin:0;display:flex;flex-direction:column;gap:12px;border:1.5px solid rgba(16,185,129,0.58);box-shadow:0 24px 60px rgba(0,0,0,0.82);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--border);">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+        <span style="font-size:16px;font-weight:900;color:#f8fafc;white-space:nowrap;">🤖 四宫格自动批量挂机出图</span>
+        <span style="font-size:11px;padding:2px 9px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.48);color:#6ee7b7;font-weight:700;white-space:nowrap;">自动洗牌组合 · 姿势置顶4K · 逐张ArcFace精修 · 自动存盘与云盘</span>
+      </div>
+      <button type="button" onclick="closeAutoBatchModal()" style="height:28px;padding:0 11px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;">✕ 关闭</button>
+    </div>
+
+    <!-- 2×2 四槽素材策略网格 -->
+    <div style="display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:10px;">
+      <!-- ① 人脸策略 -->
+      <div style="padding:11px 12px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(168,85,247,0.5);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-size:12.5px;font-weight:900;color:#e9d5ff;">🧑 ① 人脸策略</span>
+          <span id="abFaceStatusTag" style="font-size:10.5px;color:#a7f3d0;font-weight:700;">将使用当前 ① 槽人脸</span>
+        </div>
+        <select id="abFaceMode" onchange="onAutoBatchConfigChange()" style="width:100%;height:32px;padding:0 8px;border-radius:7px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:12px;font-weight:700;">
+          <option value="current" selected>📌 固定当前 ① 槽人脸（推荐）</option>
+          <option value="multi_upload">📂 上传多张本地人脸轮换</option>
+          <option value="catalog_random">🎲 从 CC0 脸库 (1499) 随机抽取</option>
+        </select>
+        <div id="abFaceMultiBox" style="display:none;flex-direction:column;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <label for="abFaceMultiInput" style="padding:4px 10px;border-radius:6px;border:1px dashed #c084fc;background:rgba(168,85,247,0.16);color:#e9d5ff;font-size:11.5px;font-weight:800;cursor:pointer;">➕ 批量选多张人脸...</label>
+            <input type="file" id="abFaceMultiInput" accept="image/*" multiple style="display:none;" onchange="onAutoBatchMultiFiles('face', this)">
+            <button type="button" onclick="clearAutoBatchMultiFiles('face')" style="padding:4px 8px;border-radius:6px;border:1px solid #475569;background:transparent;color:#94a3b8;font-size:11px;cursor:pointer;">清空</button>
+            <span id="abFaceMultiCount" style="font-size:11px;color:#94a3b8;">已选 0 张</span>
+          </div>
+          <div id="abFaceMultiThumbs" style="display:flex;gap:5px;flex-wrap:wrap;max-height:54px;overflow-y:auto;"></div>
+        </div>
+        <div id="abFaceCatalogBox" style="display:none;">
+          <select id="abFaceCatalogCat" onchange="onAutoBatchConfigChange()" style="width:100%;height:30px;padding:0 8px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;">
+            <option value="sec:正脸" selected>👤 仅纯净正脸定妆 (893张 · 锁脸最稳)</option>
+            <option value="all">✨ 全部 1,499 张演员库</option>
+            <option value="sec:生活照">👗 穿搭与氛围造型 (606张)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- ② 服饰策略 -->
+      <div style="padding:11px 12px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(236,72,153,0.5);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-size:12.5px;font-weight:900;color:#fbcfe8;">👗 ② 服饰策略</span>
+          <span id="abOutfitPoolCount" style="font-size:10.5px;color:#f9a8d4;font-weight:700;">素材池就绪</span>
+        </div>
+        <select id="abOutfitMode" onchange="onAutoBatchConfigChange()" style="width:100%;height:32px;padding:0 8px;border-radius:7px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:12px;font-weight:700;">
+          <option value="catalog_random" selected>🎲 真人服装库随机抽取（不重复洗牌）</option>
+          <option value="catalog_seq">📋 真人服装库顺序遍历</option>
+          <option value="anime_random">🌸 动漫服装库随机抽取</option>
+          <option value="current">📌 固定当前 ② 槽服饰</option>
+          <option value="none">🚫 不传服饰（留空）</option>
+        </select>
+        <div id="abOutfitFilterBox" style="display:flex;gap:6px;align-items:center;">
+          <select id="abOutfitCat" onchange="onAutoBatchConfigChange()" style="flex:1;height:30px;padding:0 8px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;">
+            <option value="all" selected>✨ 全部分类</option>
+            <option value="春季">🌸 春季穿搭</option>
+            <option value="夏季">☀️ 夏季穿搭</option>
+            <option value="秋季">🍂 秋季穿搭</option>
+            <option value="冬季">❄️ 冬季穿搭</option>
+            <option value="派对礼服">🥂 派对晚礼服</option>
+            <option value="泳装">🏖️ 泳装度假</option>
+            <option value="内衣">🔞 私房内衣</option>
+            <option value="性感">🔞 性感魅惑</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#fca5a5;white-space:nowrap;cursor:pointer;padding:0 6px;height:30px;border-radius:6px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);">
+            <input type="checkbox" id="abAllowAdult" onchange="onAutoBatchConfigChange()" style="width:13px;height:13px;accent-color:#ef4444;margin:0;">
+            <span>🔞 含18+</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- ③ 姿势策略 -->
+      <div style="padding:11px 12px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(56,189,248,0.5);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-size:12.5px;font-weight:900;color:#bae6fd;">💃 ③ 姿势动作策略</span>
+          <span id="abPosePoolCount" style="font-size:10.5px;color:#7dd3fc;font-weight:700;">素材池就绪</span>
+        </div>
+        <select id="abPoseMode" onchange="onAutoBatchConfigChange()" style="width:100%;height:32px;padding:0 8px;border-radius:7px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:12px;font-weight:700;">
+          <option value="catalog_random" selected>🎲 姿势库随机抽取（不重复洗牌）</option>
+          <option value="catalog_seq">📋 姿势库顺序遍历</option>
+          <option value="current">📌 固定当前 ③ 槽姿势</option>
+          <option value="none">🚫 不传姿势（由服装自然站姿）</option>
+        </select>
+        <div id="abPoseFilterBox" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <select id="abPoseLine" onchange="onAutoBatchConfigChange()" style="height:30px;padding:0 7px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;">
+            <option value="solo_all" selected>🧍 全部单人姿势（自动排除双人）</option>
+            <option value="全身·标准">🧍 全身·标准 (73组)</option>
+            <option value="上半身">👤 上半身特写 (80组)</option>
+            <option value="全身·性感">🔞 全身·性感 (80组)</option>
+            <option value="双人互动">🔞 双人亲密互动 (55组)</option>
+          </select>
+          <select id="abPoseAngle" onchange="onAutoBatchConfigChange()" style="height:30px;padding:0 7px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;">
+            <option value="front" selected>📷 正面机位优先（最稳锁脸）</option>
+            <option value="front_side">📷 正面 / 侧45° / 俯仰随机</option>
+            <option value="all">🎲 全部 5 机位全随机</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- ④ 场景策略 -->
+      <div style="padding:11px 12px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(16,185,129,0.5);display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-size:12.5px;font-weight:900;color:#a7f3d0;">🏞️ ④ 场景环境策略</span>
+          <span id="abSceneStatusTag" style="font-size:10.5px;color:#6ee7b7;font-weight:700;">将使用当前 ④ 槽场景</span>
+        </div>
+        <select id="abSceneMode" onchange="onAutoBatchConfigChange()" style="width:100%;height:32px;padding:0 8px;border-radius:7px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:12px;font-weight:700;">
+          <option value="current" selected>📌 固定当前 ④ 槽场景（未传则纯净棚拍）</option>
+          <option value="multi_upload">📂 上传多张本地场景图轮换（自动匹配每张比例）</option>
+          <option value="none">🚫 不传场景（纯净棚拍背景）</option>
+        </select>
+        <div id="abSceneMultiBox" style="display:none;flex-direction:column;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <label for="abSceneMultiInput" style="padding:4px 10px;border-radius:6px;border:1px dashed #34d399;background:rgba(16,185,129,0.16);color:#a7f3d0;font-size:11.5px;font-weight:800;cursor:pointer;">➕ 批量选多张场景图...</label>
+            <input type="file" id="abSceneMultiInput" accept="image/*" multiple style="display:none;" onchange="onAutoBatchMultiFiles('scene', this)">
+            <button type="button" onclick="clearAutoBatchMultiFiles('scene')" style="padding:4px 8px;border-radius:6px;border:1px solid #475569;background:transparent;color:#94a3b8;font-size:11px;cursor:pointer;">清空</button>
+            <span id="abSceneMultiCount" style="font-size:11px;color:#94a3b8;">已选 0 张</span>
+          </div>
+          <div id="abSceneMultiThumbs" style="display:flex;gap:5px;flex-wrap:wrap;max-height:54px;overflow-y:auto;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 目标数量 + 每组连抽 + 补充提示词 -->
+    <div style="padding:11px 13px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid var(--border);display:flex;flex-direction:column;gap:10px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span style="font-size:12px;font-weight:800;color:#e2e8f0;">🎯 目标总组数：</span>
+          <button type="button" class="ab-cnt-pill" onclick="setAutoBatchTotalCount(5)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">5 组</button>
+          <button type="button" class="ab-cnt-pill" onclick="setAutoBatchTotalCount(10)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">10 组</button>
+          <button type="button" class="ab-cnt-pill" onclick="setAutoBatchTotalCount(20)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #10b981;background:rgba(16,185,129,0.22);color:#6ee7b7;font-size:11.5px;font-weight:800;cursor:pointer;">20 组</button>
+          <button type="button" class="ab-cnt-pill" onclick="setAutoBatchTotalCount(30)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">30 组</button>
+          <button type="button" class="ab-cnt-pill" onclick="setAutoBatchTotalCount(50)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">50 组</button>
+          <button type="button" class="ab-cnt-pill" onclick="setAutoBatchTotalCount(100)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">100 组</button>
+          <input type="number" id="abTotalCount" value="20" min="1" max="500" oninput="onAutoBatchConfigChange()" style="width:68px;height:26px;padding:0 6px;border-radius:6px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:12px;font-weight:800;text-align:center;">
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span style="font-size:12px;font-weight:800;color:#e2e8f0;">每组连抽：</span>
+          <select id="abBatchPerCombo" onchange="onAutoBatchConfigChange()" style="height:28px;padding:0 8px;border-radius:6px;border:1px solid #475569;background:#020617;color:#fde68a;font-size:12px;font-weight:800;">
+            <option value="1" selected>1 张/组</option>
+            <option value="2">2 张/组 (同编码省时)</option>
+            <option value="3">3 张/组 (同编码省时)</option>
+            <option value="4">4 张/组 (同编码省时)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="font-size:11.5px;color:#94a3b8;font-weight:700;white-space:nowrap;">补充风格词 (可选)：</span>
+        <input type="text" id="abExtraPrompt" placeholder="留空即可；可填固定补充要求，如：暖阳逆光、柔和胶片质感、微笑看镜头..." style="flex:1;height:30px;padding:0 10px;border-radius:6px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:12px;">
+      </div>
+
+      <div id="abSummaryLine" style="font-size:11.5px;color:#94a3b8;line-height:1.5;">
+        📊 预计共生成 <b style="color:#6ee7b7;">20 张</b> 4K 原图（约 10 分钟 · 按当前分辨率设置或自动跟随场景比例 · 全程自动存本机并按月归档 Google Drive，不自动关闭 GPU）。
+      </div>
+    </div>
+
+    <!-- 实时日志/进度区（挂机开始后自动展开） -->
+    <div id="abModalRunLogWrap" style="display:none;padding:9px 11px;border-radius:8px;background:#020617;border:1px solid #334155;max-height:130px;overflow-y:auto;font-family:'SF Mono',Menlo,monospace;font-size:11px;line-height:1.55;color:#cbd5e1;"></div>
+
+    <!-- 底部操作按钮 -->
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+      <span style="font-size:11px;color:#64748b;">💡 点击「开始自动挂机」后可随时关闭本窗口，在主界面实时观看四宫格切换与右侧成片入库。</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+        <button type="button" id="abModalPauseBtn" onclick="togglePauseAutoBatch()" style="display:none;height:36px;padding:0 16px;border-radius:9px;border:1px solid #f59e0b;background:rgba(245,158,11,0.22);color:#fde68a;font-size:13px;font-weight:800;cursor:pointer;">⏸️ 暂停</button>
+        <button type="button" id="abModalStopBtn" onclick="stopAutoBatchStudio()" style="display:none;height:36px;padding:0 16px;border-radius:9px;border:1px solid #ef4444;background:rgba(239,68,68,0.22);color:#fca5a5;font-size:13px;font-weight:800;cursor:pointer;">🛑 停止挂机</button>
+        <button type="button" id="abModalStartBtn" onclick="startAutoBatchStudio()" style="height:36px;padding:0 22px;border-radius:9px;border:1px solid #10b981;background:linear-gradient(135deg,#059669,#0891b2);color:#ffffff;font-size:13.5px;font-weight:900;cursor:pointer;box-shadow:0 8px 20px -4px rgba(16,185,129,0.5);">🚀 开始自动批量挂机</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 🔄 切换工作台模型不一致确认弹窗 (点击 01~06 卡片且当前云端显存模型不匹配时弹出) -->
+<div id="tabModelSwitchModal" onclick="if(event.target===this)closeTabModelSwitchModal()" style="display:none;position:fixed;inset:0;z-index:10005;background:rgba(2,6,23,0.8);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:20px;">
+  <div class="card" style="width:100%;max-width:520px;margin:0;padding:18px 20px;border:1.5px solid rgba(168,85,247,0.65);box-shadow:0 24px 60px rgba(0,0,0,0.84);display:flex;flex-direction:column;gap:12px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--border);">
+      <span style="font-size:15.5px;font-weight:900;color:#f8fafc;">🔄 需要切换云端 GPU 模型</span>
+      <button type="button" onclick="closeTabModelSwitchModal()" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;">✕</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;line-height:1.6;">
+      <div style="padding:9px 11px;border-radius:8px;background:rgba(15,23,42,0.92);border:1px solid #334155;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span style="color:#94a3b8;font-weight:700;">当前显存运行中</span>
+        <span id="tmsCurrentModel" style="color:#6ee7b7;font-weight:800;">🟢 MiniMax-H3-Image(4K)</span>
+      </div>
+      <div style="padding:9px 11px;border-radius:8px;background:rgba(88,28,135,0.22);border:1px solid rgba(192,132,252,0.55);display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span style="color:#d8b4fe;font-weight:700;">所选功能需要</span>
+        <span id="tmsTargetModel" style="color:#ffffff;font-weight:900;">🕺 MiniMax-H3-Ref2VA</span>
+      </div>
+      <div id="tmsDriveNote" style="font-size:11.5px;color:#7dd3fc;background:rgba(14,165,233,0.12);border:1px solid rgba(56,189,248,0.35);padding:7px 10px;border-radius:8px;">
+        ☁️ 已在 Google Drive 云盘就绪 · 直接热加载切换（保留当前 G4 实例，不关机不掉卡）
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:4px;">
+      <button type="button" onclick="closeTabModelSwitchModal()" style="height:35px;padding:0 14px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12.5px;font-weight:700;cursor:pointer;">👀 仅浏览界面（暂不切换）</button>
+      <button type="button" id="btnConfirmTabModelSwitch" onclick="confirmTabModelSwitch()" style="height:35px;padding:0 18px;border-radius:8px;border:1px solid #a855f7;background:linear-gradient(135deg,#9333ea,#2563eb);color:#ffffff;font-size:13px;font-weight:900;cursor:pointer;box-shadow:0 8px 18px -4px rgba(147,51,234,0.55);">🚀 立即从云盘加载</button>
+    </div>
+  </div>
+</div>
+
 <!-- 单独一行：EasyColab 宽屏全高布局 · MiniMax-H3 (33B · 原生BF16 · 无审查) 多模态有声视频创作工作台 -->
 <div class="card" id="minimaxVideoBox" style="padding:16px 18px 13px 18px;margin-bottom:16px;border:1px solid rgba(59,130,246,0.35);background:linear-gradient(180deg, rgba(30,41,59,0.98) 0%, rgba(15,23,42,0.98) 100%);">
   <div style="display:flex;flex-direction:column;gap:12px;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border);">
@@ -4073,7 +4380,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- 6 大功能按创作流水线序列一字排开 (6列等宽醒目导航卡：01 4K生图与换装 -> 02 文生视频 -> 03 首尾帧视频 -> 04 数字人说话 -> 05 全自动短剧导演 -> 06 白模/动作迁移) -->
     <div style="display:grid;grid-template-columns:repeat(6, minmax(0, 1fr));gap:8px;width:100%;">
       <!-- 01: 4K写真生图 & 换脸换装融景 (二合一) -->
-      <button type="button" id="tabBtnImage" onclick="switchMiniMaxMode('image')" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
+      <button type="button" id="tabBtnImage" onclick="switchMiniMaxMode('image', true)" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
           <span style="font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;background:linear-gradient(135deg,rgba(244,114,182,0.25),rgba(192,132,252,0.25));color:#f472b6;">01 · 图像与换装</span>
           <span style="font-size:14px;">📸🪄</span>
@@ -4083,7 +4390,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
 
       <!-- 02: 文生音视频 (T2VA) -->
-      <button type="button" id="tabBtnT2va" onclick="switchMiniMaxMode('t2va')" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #3b82f6;background:linear-gradient(135deg,rgba(37,99,235,0.35),rgba(15,23,42,0.95));box-shadow:0 6px 16px -4px rgba(59,130,246,0.45);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
+      <button type="button" id="tabBtnT2va" onclick="switchMiniMaxMode('t2va', true)" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #3b82f6;background:linear-gradient(135deg,rgba(37,99,235,0.35),rgba(15,23,42,0.95));box-shadow:0 6px 16px -4px rgba(59,130,246,0.45);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
           <span style="font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;background:rgba(59,130,246,0.28);color:#93c5fd;">02 · 纯文生视频</span>
           <span style="font-size:14px;">✨</span>
@@ -4093,7 +4400,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
 
       <!-- 03: 首尾帧生音视频 (FL2VA) -->
-      <button type="button" id="tabBtnFl2va" onclick="switchMiniMaxMode('fl2va')" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
+      <button type="button" id="tabBtnFl2va" onclick="switchMiniMaxMode('fl2va', true)" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
           <span style="font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;background:rgba(56,189,248,0.22);color:#38bdf8;">03 · 图生视频</span>
           <span style="font-size:14px;">🖼️</span>
@@ -4103,7 +4410,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
 
       <!-- 04: 数字人音频驱动 (LongCat-Avatar) -->
-      <button type="button" id="tabBtnAvatar" onclick="switchMiniMaxMode('avatar')" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
+      <button type="button" id="tabBtnAvatar" onclick="switchMiniMaxMode('avatar', true)" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
           <span style="font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;background:rgba(16,185,129,0.22);color:#34d399;">04 · 口型配音</span>
           <span style="font-size:14px;">🎭</span>
@@ -4113,7 +4420,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
 
       <!-- 05: 短剧分镜全自动导演台 -->
-      <button type="button" id="tabBtnAutoDrama" onclick="switchMiniMaxMode('drama')" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
+      <button type="button" id="tabBtnAutoDrama" onclick="switchMiniMaxMode('drama', true)" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
           <span style="font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;background:rgba(245,158,11,0.24);color:#fbbf24;">05 · 全剧集总控</span>
           <span style="font-size:14px;">🎬</span>
@@ -4123,7 +4430,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
 
       <!-- 06: 白模/深度动作迁移 (MiniMax-H3-Ref2VA) -->
-      <button type="button" id="tabBtnRef2va" onclick="switchMiniMaxMode('ref2va')" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
+      <button type="button" id="tabBtnRef2va" onclick="switchMiniMaxMode('ref2va', true)" style="text-align:left;padding:9px 10px;border-radius:10px;border:1.5px solid #475569;background:rgba(15,23,42,0.85);cursor:pointer;display:flex;flex-direction:column;gap:3px;transition:all 0.18s;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
           <span style="font-size:10px;font-weight:900;padding:1px 6px;border-radius:4px;background:rgba(168,85,247,0.26);color:#d8b4fe;">06 · 白模动作</span>
           <span style="font-size:14px;">🕺</span>
@@ -4131,171 +4438,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div style="font-size:12.5px;font-weight:800;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">白模/动作迁移</div>
         <div style="font-size:10px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Ref2VA · 白模/深度换人换景</div>
       </button>
-    </div>
-  </div>
-
-  <!-- 01 · 双生图引擎顶部切换条 (MiniMax-H3-Image 4K vs Qwen-Image-2.1 满血BF16 · 3D控姿势) -->
-  <div id="imageEngineSwitchBar" style="display:none;grid-template-columns:repeat(2, minmax(0, 1fr));gap:10px;margin-bottom:12px;">
-    <button type="button" id="btnImgEngH3" onclick="switchImageEngine('h3')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 14px;border-radius:10px;border:1.5px solid #ec4899;background:linear-gradient(135deg,rgba(236,72,153,0.26),rgba(147,51,234,0.22),rgba(15,23,42,0.95));color:#fdf2f8;cursor:pointer;text-align:left;transition:all 0.16s;">
-      <div style="min-width:0;">
-        <div style="font-size:13px;font-weight:900;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">📸 引擎 A：MiniMax-H3-Image (33B · 4K直出/换装)</div>
-        <div style="font-size:11px;color:#fbcfe8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">1680万像素原生4K · 四宫格免Mask锁脸换装 · 6步极速</div>
-      </div>
-      <span id="chkImgEngH3" style="font-size:13px;font-weight:900;color:#f472b6;flex-shrink:0;">✔ 使用中</span>
-    </button>
-    <button type="button" id="btnImgEngQwen" onclick="switchImageEngine('qwen21')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 14px;border-radius:10px;border:1.5px solid #334155;background:rgba(15,23,42,0.86);color:#cbd5e1;cursor:pointer;text-align:left;transition:all 0.16s;">
-      <div style="min-width:0;">
-        <div style="font-size:13px;font-weight:900;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🎨 引擎 B：Qwen-Image-2.1 (满血BF16破限 · 3D控姿势)</div>
-        <div style="font-size:11px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">双BF16底模 + Heretic破限 + 170套3D姿势库 + 双LoRA叠加 (G4/H100/A100通吃)</div>
-      </div>
-      <span id="chkImgEngQwen" style="font-size:13px;font-weight:900;color:#38bdf8;display:none;flex-shrink:0;">✔ 使用中</span>
-    </button>
-  </div>
-
-  <!-- 01-B · Qwen-Image-2.1 满血 BF16 破限生图 & 170 套 3D 人偶控姿势工作台 -->
-  <div id="qwenImageStudioRow" style="display:none;padding:12px 14px;margin-bottom:14px;background:linear-gradient(135deg, rgba(15,23,42,0.98) 0%, rgba(12,74,110,0.48) 55%, rgba(49,46,129,0.45) 100%);border:1.5px solid rgba(56,189,248,0.62);border-radius:12px;">
-    <!-- 顶部栏：3 种创作模式切换 + 双满血 BF16 底模切换 + 一键配方预设 -->
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <span style="font-size:13.5px;font-weight:900;color:#e0f2fe;white-space:nowrap;">🎨 1. Qwen-Image-2.1 模式</span>
-        <div style="display:inline-flex;gap:4px;padding:3px;border-radius:8px;background:#020617;border:1px solid #334155;">
-          <button type="button" id="qwenSubBtnT2i" onclick="switchQwenImageSubMode('t2i')" style="height:25px;padding:0 10px;border-radius:6px;border:none;background:#0ea5e9;color:#ffffff;font-size:11.5px;font-weight:800;cursor:pointer;">✨ 文生图 (T2I)</button>
-          <button type="button" id="qwenSubBtnEdit" onclick="switchQwenImageSubMode('edit')" style="height:25px;padding:0 10px;border-radius:6px;border:none;background:transparent;color:#94a3b8;font-size:11.5px;font-weight:700;cursor:pointer;">✂️ 保脸改图 (Edit)</button>
-          <button type="button" id="qwenSubBtnPose" onclick="switchQwenImageSubMode('pose')" style="height:25px;padding:0 10px;border-radius:6px;border:none;background:transparent;color:#94a3b8;font-size:11.5px;font-weight:700;cursor:pointer;">🕺 3D人偶控姿势 (170式)</button>
-        </div>
-      </div>
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <select id="qwenBaseModelSelect" style="height:27px;padding:0 8px;border-radius:6px;border:1px solid #38bdf8;background:#0f172a;color:#bae6fd;font-size:11.5px;font-weight:800;cursor:pointer;" title="两套 13.25GB 满血 BF16 主干均已常驻云盘，可随时无损热切换">
-          <option value="chatr" selected>🔥 底模: ChatR 无审查 Omni BF16 (直出未审查·推荐)</option>
-          <option value="official">✨ 底模: 官方满血原版 BF16 (原味+自由挂LoRA)</option>
-        </select>
-        <button type="button" onclick="applyQwenRecipe('author')" style="height:27px;padding:0 9px;border-radius:6px;border:1px solid rgba(244,114,182,0.55);background:rgba(244,114,182,0.16);color:#fbcfe8;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;" title="作者级满血质感：er_sde + beta · 50步 · CFG 2.5 · 1152×1728">🏆 作者50步质感</button>
-        <button type="button" onclick="applyQwenRecipe('turbo')" style="height:27px;padding:0 9px;border-radius:6px;border:1px solid rgba(245,158,11,0.55);background:rgba(245,158,11,0.16);color:#fde68a;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;" title="挂载 8步 Turbo LoRA 极速抽卡：euler + simple · 8步 · CFG 1.0">⚡ 8步Turbo极速</button>
-        <button type="button" onclick="applyQwenRecipe('pose')" style="height:27px;padding:0 9px;border-radius:6px;border:1px solid rgba(56,189,248,0.55);background:rgba(56,189,248,0.16);color:#bae6fd;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;" title="3D控姿黄金配方：VNCCS LoRA @ 1.0 · 25步 · CFG 1.0 · euler/simple">🕺 25步控姿配方</button>
-      </div>
-    </div>
-
-    <!-- 第二排：双 LoRA 热挂载槽 + 采样器 / 调度器 / CFG -->
-    <div style="display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1.15fr) auto;gap:8px;align-items:center;margin-bottom:10px;padding:8px 10px;border-radius:9px;background:rgba(2,6,23,0.78);border:1px solid rgba(56,189,248,0.32);">
-      <div style="display:flex;align-items:center;gap:5px;min-width:0;">
-        <span style="font-size:11px;font-weight:800;color:#7dd3fc;white-space:nowrap;flex-shrink:0;">🔌 主LoRA</span>
-        <select id="qwenLora1Select" style="flex:1;min-width:0;width:0;height:26px;padding:0 6px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:11.5px;font-weight:700;">
-          <option value="">🚫 不挂载主 LoRA (ChatR底模已自带无审查)</option>
-          <option value="chatrlabs-omni-lora-v0.1-bf16.safetensors">🔥 ChatR Uncensored Omni LoRA (质感强化)</option>
-          <option value="VNCCS_QI2_PoseStudioV1.1.safetensors">🕺 VNCCS PoseStudio V1.1 (3D人偶控姿·稳定)</option>
-          <option value="VNCCS_QI2_PoseStudioV3.safetensors">🕺 VNCCS PoseStudio V3 (3D人偶控姿·新版)</option>
-          <option value="Qwen-Image-2.1-NSFW-Image-Edit.safetensors">✂️ NSFW Image Edit (保脸改图/换装专用)</option>
-          <option value="chatrlabs-omni-turbo-8step-fp32.safetensors">⚡ ChatR 8步 Turbo 加速 LoRA</option>
-        </select>
-        <input type="number" id="qwenLora1Str" value="1.0" min="0.1" max="1.5" step="0.05" style="width:48px;height:26px;padding:0 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#fde68a;font-size:11.5px;font-weight:700;text-align:center;" title="主 LoRA 权重">
-      </div>
-      <div style="display:flex;align-items:center;gap:5px;min-width:0;">
-        <span style="font-size:11px;font-weight:800;color:#c4b5fd;white-space:nowrap;flex-shrink:0;">➕ 副LoRA</span>
-        <select id="qwenLora2Select" style="flex:1;min-width:0;width:0;height:26px;padding:0 6px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:11.5px;font-weight:700;">
-          <option value="" selected>🚫 无 (可叠加 Turbo / 自定义云盘 LoRA)</option>
-          <option value="chatrlabs-omni-turbo-8step-fp32.safetensors">⚡ ChatR 8步 Turbo 加速 LoRA</option>
-          <option value="chatrlabs-omni-lora-v0.1-bf16.safetensors">🔥 ChatR Uncensored Omni LoRA</option>
-          <option value="Qwen-Image-2.1-NSFW-Image-Edit.safetensors">✂️ NSFW Image Edit (改图专用)</option>
-          <option value="VNCCS_QI2_PoseStudioV1.1.safetensors">🕺 VNCCS PoseStudio V1.1</option>
-          <option value="VNCCS_QI2_PoseStudioV3.safetensors">🕺 VNCCS PoseStudio V3</option>
-        </select>
-        <input type="number" id="qwenLora2Str" value="0.8" min="0.1" max="1.5" step="0.05" style="width:48px;height:26px;padding:0 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#fde68a;font-size:11.5px;font-weight:700;text-align:center;" title="副 LoRA 权重">
-        <button type="button" onclick="refreshQwenCloudLoras(true)" style="height:26px;padding:0 7px;border-radius:5px;border:1px solid #475569;background:#0f172a;color:#93c5fd;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;" title="扫描云盘 gdrive:models/Qwen-Image-2.1-Uncensored/loras/ 中的全部自定义 Civitai LoRA">🔄</button>
-      </div>
-      <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-        <select id="qwenSamplerSelect" style="height:26px;padding:0 6px;border-radius:5px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:11px;font-weight:700;" title="采样器">
-          <option value="er_sde" selected>er_sde</option>
-          <option value="euler">euler</option>
-          <option value="dpmpp_2m">dpmpp_2m</option>
-          <option value="uni_pc">uni_pc</option>
-        </select>
-        <select id="qwenSchedulerSelect" style="height:26px;padding:0 6px;border-radius:5px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:11px;font-weight:700;" title="调度器">
-          <option value="beta" selected>beta</option>
-          <option value="simple">simple</option>
-          <option value="normal">normal</option>
-          <option value="karras">karras</option>
-        </select>
-        <span style="font-size:11px;color:#94a3b8;font-weight:700;">CFG</span>
-        <input type="number" id="qwenCfgInput" value="2.5" min="1.0" max="8.0" step="0.1" style="width:46px;height:26px;padding:0 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#6ee7b7;font-size:11.5px;font-weight:800;text-align:center;">
-      </div>
-    </div>
-
-    <!-- 第三排：作者 7 要素快捷提示词 & L0-L3 大胆度阶梯快捷填入条 -->
-    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
-      <span style="font-size:11px;font-weight:800;color:#94a3b8;">📝 作者级写词助手：</span>
-      <select id="qwenPromptTplSelect" onchange="applyQwenPromptTemplate(this.value)" style="height:25px;padding:0 8px;border-radius:6px;border:1px solid rgba(56,189,248,0.5);background:#0f172a;color:#bae6fd;font-size:11px;font-weight:700;cursor:pointer;">
-        <option value="">✨ 一键套用 7 要素作者结构 / L0-L3 阶梯模板...</option>
-        <option value="l0_editorial">L0 · 街拍/杂志感（全着装自然光 · 85mm特写）</option>
-        <option value="l1_seaside">L1 · 海边湿身泳装（夕阳反光 + 水珠真皮质感）</option>
-        <option value="l2_lowangle">L2 · 极低机位仰拍私房（暖光百叶窗 + 油润肌肤）</option>
-        <option value="l2_kneel_back">L2 · 窗边跪姿回眸（晨光逆光发丝 + 35mm电影感）</option>
-        <option value="edit_outfit">✂️ Edit 改图模板：保持原脸与姿势，替换穿搭与光影</option>
-        <option value="pose_scene">🕺 3D控姿补充场景模板：替换为海边日落/私房暖光场景</option>
-      </select>
-      <span style="font-size:11px;color:#64748b;">💡 提示：在 <b>文生图</b> 模式下无需传图；切到 <b>保脸改图</b> 或 <b>3D人偶控姿势</b> 将展开下方角色图与 170 姿势可视化库</span>
-    </div>
-
-    <!-- 第四排（仅 Edit / Pose 模式展开）：左侧角色原图槽 + 右侧 170 套 3D 姿势可视化选择器 -->
-    <div id="qwenMediaWorkspace" style="display:none;grid-template-columns:250px minmax(0, 1fr);gap:10px;align-items:stretch;">
-      <!-- 角色原图槽 -->
-      <div style="padding:9px 10px;border-radius:10px;background:rgba(2,6,23,0.88);border:1.5px solid #a855f7;display:flex;flex-direction:column;gap:6px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
-          <span style="font-size:12px;font-weight:900;color:#e9d5ff;white-space:nowrap;">🧑 角色原图 (保脸)</span>
-          <div style="display:flex;gap:3px;">
-            <button type="button" onclick="grabPreviewToQwenChar()" style="padding:2px 6px;font-size:10px;font-weight:800;border-radius:4px;border:1px solid #10b981;background:rgba(16,185,129,0.2);color:#6ee7b7;cursor:pointer;" title="一键把右侧刚生成好的 H3/Qwen 预览图载入这里换姿势！">📋取预览</button>
-            <button type="button" onclick="openCc0PortraitGalleryModal('QWEN_CHAR_SLOT', 'portrait')" style="padding:2px 6px;font-size:10px;font-weight:800;border-radius:4px;border:1px solid #c084fc;background:rgba(192,132,252,0.2);color:#e9d5ff;cursor:pointer;" title="从 1,499 张 CC0 高清人脸库挑选">👩脸库</button>
-            <button type="button" onclick="clearQwenCharSlot()" style="padding:2px 5px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;">✕</button>
-          </div>
-        </div>
-        <label style="position:relative;flex:1;min-height:220px;border-radius:8px;border:1.5px dashed #7e22ce;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
-          <img id="qwenCharImg" style="display:none;width:100%;height:100%;max-height:260px;object-fit:contain;background:#020617;">
-          <div id="qwenCharEmpty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:10px;">
-            <div style="font-size:28px;margin-bottom:4px;">🧑</div>
-            <div style="color:#e9d5ff;font-weight:800;">点击上传【角色原图】</div>
-            <div style="font-size:10.5px;color:#64748b;margin-top:4px;">可点右上「📋取预览」直接接力<br>刚用 H3 4K 生成的角色图换姿势</div>
-          </div>
-          <input type="file" id="inpQwenCharFile" accept="image/*" style="display:none;" onchange="onQwenCharFileChange(this)">
-        </label>
-      </div>
-
-      <!-- 右侧：170 套 3D 姿势库选择器 (仅 Pose 模式显示) / Edit 说明卡 (Edit 模式显示) -->
-      <div id="qwenPoseLibraryPanel" style="padding:9px 10px;border-radius:10px;background:rgba(2,6,23,0.88);border:1.5px solid #38bdf8;display:flex;flex-direction:column;gap:7px;min-width:0;overscroll-behavior:contain;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-            <span style="font-size:12px;font-weight:900;color:#bae6fd;white-space:nowrap;">🕺 170 套 3D 姿势库</span>
-            <span id="qwenSelectedPoseBadge" style="font-size:11px;padding:1px 8px;border-radius:999px;background:rgba(56,189,248,0.16);border:1px solid rgba(56,189,248,0.42);color:#7dd3fc;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px;">未选姿势（请点击下方任意姿势）</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            <label title="开启后：云端 GPU 会在 0.4 秒内自动将所选姿势图转为无纹理 3D 素白模，彻底防止原图发色/脸型/服饰串入您的角色" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;color:#6ee7b7;cursor:pointer;white-space:nowrap;">
-              <input type="checkbox" id="chkQwenAutoClayPose" checked style="width:13px;height:13px;accent-color:#10b981;margin:0;">
-              <span>🗿 自动转3D素白模防串脸</span>
-            </label>
-            <input type="text" id="inpQwenPoseSearch" oninput="renderQwenPoseGrid()" placeholder="🔍 搜索姿势名 (如 kneel / sit / ballet)..." style="height:24px;width:185px;padding:0 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:11px;">
-            <button type="button" onclick="openCc0PortraitGalleryModal('QWEN_POSE_SLOT', 'pose')" style="height:24px;padding:0 7px;border-radius:5px;border:1px solid #38bdf8;background:rgba(56,189,248,0.18);color:#bae6fd;font-size:10.5px;font-weight:800;cursor:pointer;white-space:nowrap;" title="也支持从内置 1,440 式 PoseWear 3D 白模库点选">💃衣姿库(1440)</button>
-            <label style="height:24px;padding:0 7px;border-radius:5px;border:1px solid #64748b;background:#0f172a;color:#cbd5e1;font-size:10.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;white-space:nowrap;">
-              📤传姿势图
-              <input type="file" id="inpQwenCustomPose" accept="image/*" style="display:none;" onchange="onQwenCustomPoseUpload(this)">
-            </label>
-          </div>
-        </div>
-        <!-- 分类过滤胶囊 -->
-        <div id="qwenPoseCatBar" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;"></div>
-        <!-- 可滚动缩略图网格 -->
-        <div id="qwenPoseGrid" style="display:grid;grid-template-columns:repeat(auto-fill, minmax(68px, 1fr));grid-auto-rows:max-content;align-content:start;gap:6px;height:236px;max-height:236px;overflow-y:auto;overscroll-behavior:contain;padding:6px;border-radius:8px;background:#0f172a;border:1px solid #1e293b;">
-          <div style="grid-column:1/-1;text-align:center;color:#64748b;font-size:12px;padding:24px;">正在加载 170 套 3D 姿势库...</div>
-        </div>
-      </div>
-
-      <!-- Edit 模式右侧提示说明 -->
-      <div id="qwenEditGuidePanel" style="display:none;padding:12px 14px;border-radius:10px;background:rgba(2,6,23,0.78);border:1px dashed #6366f1;flex-direction:column;justify-content:center;gap:8px;">
-        <div style="font-size:13px;font-weight:900;color:#c7d2fe;">✂️ Qwen-Image-2.1 保脸改图 (Edit) 使用技巧</div>
-        <div style="font-size:12px;color:#cbd5e1;line-height:1.6;">
-          1. 在左侧上传（或点 <b>「📋取预览」</b> 载入）要修改的角色照片。<br>
-          2. 建议在上方主 LoRA 选择 <b>「✂️ NSFW Image Edit」</b>（权重 1.0）或 <b>ChatR 无审查底模</b> 直出。<br>
-          3. 在下方提示词框中用自然语言写清楚要改的部分（如换装、换姿势、改光照、换背景），并加上 <code>keep the exact face and identity of &lt;image 1&gt;</code>，即可严格锁脸精修！<br>
-          4. 分辨率选择 <b>「📐 自动跟随参考图比例」</b> 时，Edit 构图零偏移。
-        </div>
-      </div>
     </div>
   </div>
 
@@ -4324,6 +4466,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </select>
           <button type="button" onclick="sendCurrentPreviewToDramaRole()" style="height:20px;padding:0 6px;font-size:10.5px;font-weight:800;border-radius:4px;border:1px solid #10b981;background:rgba(16,185,129,0.22);color:#6ee7b7;cursor:pointer;white-space:nowrap;" title="把生成好的图直接设为短剧对应角色定妆照">📌定妆</button>
         </div>
+        <button type="button" id="btnOpenAutoBatchModal" onclick="openAutoBatchModal()" style="height:26px;padding:0 10px;font-size:11px;font-weight:900;border-radius:6px;border:1px solid #10b981;background:linear-gradient(135deg,rgba(16,185,129,0.28),rgba(6,182,212,0.24));color:#a7f3d0;cursor:pointer;white-space:nowrap;box-shadow:0 0 12px rgba(16,185,129,0.22);" title="一键开启自动批量挂机出图：固定当前①人脸/④场景（或导入多图轮换），自动遍历/随机组合服装库×姿势库批量出 4K 大图，支持暂停/续跑">🤖 自动挂机</button>
         <button type="button" id="btnRunFusionTurnaround" onclick="startCharacterTurnaroundSheetGenerate()" style="height:26px;padding:0 9px;font-size:11px;font-weight:800;border-radius:6px;border:1px solid #38bdf8;background:rgba(14,165,233,0.2);color:#bae6fd;cursor:pointer;white-space:nowrap;" title="一键直出同一角色『正面 + 3/4侧 + 90°正侧 + 背面』同框四视图定妆卡">📐 四视图</button>
         <button type="button" onclick="toggleFusionAdvancedDrawer()" id="btnToggleFusionAdv" style="height:26px;padding:0 8px;font-size:11px;font-weight:700;border-radius:6px;border:1px solid #475569;background:rgba(15,23,42,0.85);color:#cbd5e1;cursor:pointer;white-space:nowrap;">⚙️ 微调 ▾</button>
         <button type="button" onclick="clearAllFourFusionSlots()" style="height:26px;padding:0 8px;font-size:11px;font-weight:700;border-radius:6px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;cursor:pointer;white-space:nowrap;" title="一键清空全部 4 个槽位（恢复纯文生4K模式）">🗑️ 清空四槽</button>
@@ -4342,17 +4485,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button type="button" onclick="clearFusionSlot(0)" style="padding:2px 6px;font-size:10.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;" title="清空人脸槽">✕</button>
           </div>
         </div>
-        <label style="position:relative;height:172px;border-radius:8px;border:1.5px dashed #7e22ce;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+        <div style="position:relative;height:172px;">
           <span id="fusionFaceFocusBadge" style="display:none;position:absolute;top:6px;left:6px;z-index:3;font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(2,6,23,0.84);color:#6ee7b7;border:1px solid #10b981;font-weight:700;white-space:nowrap;pointer-events:none;backdrop-filter:blur(4px);">🎯已自动聚焦脸部</span>
           <button type="button" id="btnToggleFusionFaceCrop" onclick="event.preventDefault();event.stopPropagation();toggleFusionFaceCropMode();" style="display:none;position:absolute;bottom:6px;right:6px;z-index:3;padding:2px 8px;font-size:10px;font-weight:700;border-radius:6px;border:1px solid #38bdf8;background:rgba(2,6,23,0.86);color:#7dd3fc;cursor:pointer;white-space:nowrap;backdrop-filter:blur(4px);" title="在『聚焦脸部特写』与『全身未裁切原图』之间一键切换">↺ 切回全身原图</button>
-          <img id="fusionSlot1Img" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;">
-          <div id="fusionSlot1Empty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:8px;">
-            <div style="font-size:26px;margin-bottom:4px;">🧑</div>
-            <div style="color:#e9d5ff;font-weight:800;">点击上传【人脸照片】</div>
-            <div style="font-size:10.5px;color:#64748b;margin-top:3px;">或点右上角「👩 脸库(1499)」选演员</div>
-          </div>
-          <input type="file" id="inpFusionSlot1" accept="image/*" style="display:none;" onchange="onFusionSlotFileChange(0, this)">
-        </label>
+          <label for="inpFusionSlot1" ondragover="event.preventDefault();this.style.borderColor='#c084fc';" ondragleave="this.style.borderColor='#7e22ce';" ondrop="this.style.borderColor='#7e22ce';handleFusionSlotDrop('face', event);" style="position:relative;width:100%;height:100%;box-sizing:border-box;border-radius:8px;border:1.5px dashed #7e22ce;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <img id="fusionSlot1Img" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;">
+            <div id="fusionSlot1Empty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:8px;">
+              <div style="font-size:26px;margin-bottom:4px;">🧑</div>
+              <div style="color:#e9d5ff;font-weight:800;">点击或拖入【人脸照片】</div>
+              <div style="font-size:10.5px;color:#64748b;margin-top:3px;">或点右上角「👩 脸库(1499)」选演员</div>
+            </div>
+            <input type="file" id="inpFusionSlot1" accept="image/*" style="display:none;" onchange="onFusionSlotFileChange(0, this)">
+          </label>
+        </div>
       </div>
 
       <!-- 槽位 ②：👗 服饰穿搭 / 被换脸目标图 (选填) -->
@@ -4364,11 +4509,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button type="button" onclick="clearFusionOutfitSlot()" style="padding:2px 6px;font-size:10.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;" title="清空服饰槽">✕</button>
           </div>
         </div>
-        <label style="position:relative;height:172px;border-radius:8px;border:1.5px dashed #be185d;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+        <label for="inpFusionOutfit" ondragover="event.preventDefault();this.style.borderColor='#f472b6';" ondragleave="this.style.borderColor='#be185d';" ondrop="this.style.borderColor='#be185d';handleFusionSlotDrop('outfit', event);" style="position:relative;height:172px;box-sizing:border-box;border-radius:8px;border:1.5px dashed #be185d;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
           <img id="fusionOutfitImg" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;">
           <div id="fusionOutfitEmpty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:8px;">
             <div style="font-size:26px;margin-bottom:4px;">👗</div>
-            <div style="color:#fbcfe8;font-weight:800;">点击上传【服饰/被换脸照】</div>
+            <div style="color:#fbcfe8;font-weight:800;">点击或拖入【服饰/被换脸照】</div>
             <div style="font-size:10.5px;color:#64748b;margin-top:3px;">传真人穿搭照也会自动剥离原模特头脸</div>
           </div>
           <input type="file" id="inpFusionOutfit" accept="image/*" style="display:none;" onchange="onFusionDedicatedSlotFileChange(0, this)">
@@ -4390,17 +4535,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button type="button" onclick="clearFusionPoseSlot()" style="padding:2px 5px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;" title="清空姿势槽">✕</button>
           </div>
         </div>
-        <label style="position:relative;height:172px;border-radius:8px;border:1.5px dashed #0284c7;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+        <div style="position:relative;height:172px;">
           <span id="fusionPoseGuideBadge" style="display:none;position:absolute;top:6px;left:6px;z-index:3;font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(88,28,135,0.88);color:#f3e8ff;border:1px solid #c084fc;font-weight:700;white-space:nowrap;pointer-events:none;backdrop-filter:blur(4px);">🗿已转3D白模</span>
           <button type="button" id="btnToggleFusionPoseOrig" onclick="event.preventDefault();event.stopPropagation();toggleFusionPoseOrigMode();" style="display:none;position:absolute;bottom:6px;right:6px;z-index:3;padding:2px 7px;font-size:10px;font-weight:700;border-radius:6px;border:1px solid #38bdf8;background:rgba(2,6,23,0.88);color:#7dd3fc;cursor:pointer;white-space:nowrap;backdrop-filter:blur(4px);" title="在『白模/深度姿势图』与『未转换原图』之间一键切换">↺ 切回原图</button>
-          <img id="fusionPoseImg" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;">
-          <div id="fusionPoseEmpty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:8px;">
-            <div style="font-size:26px;margin-bottom:4px;">💃</div>
-            <div style="color:#bae6fd;font-weight:800;">点击上传【姿势参考图】</div>
-            <div style="font-size:10.5px;color:#64748b;margin-top:3px;">传真人照可点右上角「🗿白模 ⚡转」剥离原人脸衣服</div>
-          </div>
-          <input type="file" id="inpFusionPose" accept="image/*" style="display:none;" onchange="onFusionDedicatedSlotFileChange(1, this)">
-        </label>
+          <label for="inpFusionPose" ondragover="event.preventDefault();this.style.borderColor='#38bdf8';" ondragleave="this.style.borderColor='#0284c7';" ondrop="this.style.borderColor='#0284c7';handleFusionSlotDrop('pose', event);" style="position:relative;width:100%;height:100%;box-sizing:border-box;border-radius:8px;border:1.5px dashed #0284c7;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <img id="fusionPoseImg" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;">
+            <div id="fusionPoseEmpty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:8px;">
+              <div style="font-size:26px;margin-bottom:4px;">💃</div>
+              <div style="color:#bae6fd;font-weight:800;">点击或拖入【姿势参考图】</div>
+              <div style="font-size:10.5px;color:#64748b;margin-top:3px;">传真人照可点右上角「🗿白模 ⚡转」剥离原人脸衣服</div>
+            </div>
+            <input type="file" id="inpFusionPose" accept="image/*" style="display:none;" onchange="onFusionDedicatedSlotFileChange(1, this)">
+          </label>
+        </div>
       </div>
 
       <!-- 槽位 ④：🏞️ 场景环境 (选填) -->
@@ -4409,11 +4556,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="fusionSlot3Title" style="font-size:12.5px;font-weight:900;color:#a7f3d0;white-space:nowrap;">🏞️ ④ 场景环境 <span style="font-size:10.5px;color:#34d399;font-weight:600;">(选填)</span></span>
           <button type="button" onclick="clearFusionSlot(2)" style="padding:2px 6px;font-size:10.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;" title="清空场景槽">✕</button>
         </div>
-        <label style="position:relative;height:172px;border-radius:8px;border:1.5px dashed #059669;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+        <label for="inpFusionSlot3" ondragover="event.preventDefault();this.style.borderColor='#34d399';" ondragleave="this.style.borderColor='#059669';" ondrop="this.style.borderColor='#059669';handleFusionSlotDrop('scene', event);" style="position:relative;height:172px;box-sizing:border-box;border-radius:8px;border:1.5px dashed #059669;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
           <img id="fusionSlot3Img" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;">
           <div id="fusionSlot3Empty" style="text-align:center;color:#94a3b8;font-size:11.5px;padding:8px;">
             <div style="font-size:26px;margin-bottom:4px;">🏞️</div>
-            <div id="fusionSlot3MainHint" style="color:#a7f3d0;font-weight:800;">点击上传【场景环境图】</div>
+            <div id="fusionSlot3MainHint" style="color:#a7f3d0;font-weight:800;">点击或拖入【场景环境图】</div>
             <div id="fusionSlot3SubHint" style="font-size:10.5px;color:#64748b;margin-top:3px;">不传=纯净棚拍背景；传图=融入实景光影</div>
           </div>
           <input type="file" id="inpFusionSlot3" accept="image/*" style="display:none;" onchange="onFusionSlotFileChange(2, this)">
@@ -4429,14 +4576,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button type="button" id="btnRunFusionStudio" onclick="startFusionStudioGenerate()" style="display:none;">🪄 一键开始合成</button>
     <button type="button" id="btnStopFusionStudio" onclick="stopFusionBatchGenerate()" style="display:none;">🛑 停止</button>
 
-    <!-- 角色合成专属实时进度条与状态提示 -->
+    <!-- 角色合成专属实时进度条与状态提示（仅运行中显示进度条，完成后自动收起，成片统一在下方「生成结果预览 + 本地历史」展示） -->
     <div id="fusionProgressWrap" style="display:none;margin-top:8px;">
-      <div class="progress-bar" style="height:7px;background:#0f172a;"><div class="progress-fill" id="fusionProgressBar" style="width:8%;background:linear-gradient(90deg,#a855f7,#ec4899,#10b981);"></div></div>
+      <div class="progress-bar" style="height:6px;background:#0f172a;"><div class="progress-fill" id="fusionProgressBar" style="width:8%;background:linear-gradient(90deg,#a855f7,#ec4899,#10b981);"></div></div>
     </div>
     <div id="fusionStudioStatusText" style="margin-top:4px;font-size:12px;font-weight:700;color:#cbd5e1;"></div>
 
-    <!-- 批量合成结果缩略图画廊 (当生成 1~N 张后在此横向展示，点击任意一张即可在下方大屏查看/流转) -->
-    <div id="fusionBatchResultsBar" style="display:none;margin-top:10px;padding:8px 10px;border-radius:8px;background:rgba(2,6,23,0.78);border:1px solid rgba(192,132,252,0.4);"></div>
+    <!-- 🤖 自动批量挂机运行中控制条（仅挂机运行/暂停时展示） -->
+    <div id="autoBatchLiveBanner" style="display:none;margin-top:8px;padding:8px 12px;border-radius:9px;background:linear-gradient(135deg,rgba(6,78,59,0.55),rgba(15,23,42,0.92));border:1px solid rgba(16,185,129,0.6);gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+      <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="abLiveTitle" style="font-size:12.5px;font-weight:900;color:#6ee7b7;">🤖 自动批量挂机运行中 · 第 1 / 20 组</span>
+          <span id="abLiveStats" style="font-size:11px;padding:1px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#a7f3d0;font-weight:700;">已产出 0 张 · 失败 0</span>
+        </div>
+        <div id="abLiveSub" style="font-size:11.5px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">正在准备下一组四宫格素材组合...</div>
+        <div class="progress-bar" style="height:5px;background:#020617;margin-top:2px;"><div class="progress-fill green" id="abLiveProgressBar" style="width:4%;"></div></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        <button type="button" id="abLivePauseBtn" onclick="togglePauseAutoBatch()" style="height:28px;padding:0 11px;border-radius:7px;border:1px solid #f59e0b;background:rgba(245,158,11,0.2);color:#fde68a;font-size:11.5px;font-weight:800;cursor:pointer;white-space:nowrap;">⏸️ 暂停</button>
+        <button type="button" onclick="stopAutoBatchStudio()" style="height:28px;padding:0 11px;border-radius:7px;border:1px solid #ef4444;background:rgba(239,68,68,0.2);color:#fca5a5;font-size:11.5px;font-weight:800;cursor:pointer;white-space:nowrap;">🛑 停止挂机</button>
+        <button type="button" onclick="openAutoBatchModal()" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;">⚙️ 面板</button>
+      </div>
+    </div>
 
     <!-- 可选展开：⚙️ 高级微调抽屉 (默认 display:none 隐藏，点右上角「⚙️ 高级微调」才展开) -->
     <div id="fusionAdvancedDrawer" style="display:none;margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(2,6,23,0.85);border:1px dashed #64748b;">
@@ -4901,13 +5062,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- 06 · 白模/深度动作迁移工作台 (MiniMax-H3-Ref2VA · 默认隐藏，切换至 ref2va 显示) -->
+  <!-- 06 · 白模/深度动作迁移工作台 (MiniMax-H3-Ref2VA · 上：左右素材等高双栏 + 下：通栏单排控制条) -->
   <div id="ref2vaStudioRow" style="display:none;padding:12px 14px;margin-bottom:14px;background:linear-gradient(135deg, rgba(15,23,42,0.98) 0%, rgba(59,7,100,0.78) 100%);border:1.5px solid rgba(168,85,247,0.68);border-radius:12px;">
-    <!-- 顶栏：标题 + 白模库 + 一键从 𝕏 灵感库导入 + 清空 -->
+    <!-- 顶栏：简洁标题 + 白模库 + 𝕏 灵感库 + 清空 -->
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(168,85,247,0.28);">
       <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-        <span style="font-size:14.5px;font-weight:900;color:#f3e8ff;white-space:nowrap;">🕺 1. 白模/动作引导视频 &lt;Video 1&gt; 与多参考图 &lt;Picture 1~4&gt;</span>
-        <span style="font-size:11px;padding:2px 9px;border-radius:999px;background:rgba(168,85,247,0.2);border:1px solid rgba(192,132,252,0.45);color:#e9d5ff;font-weight:700;white-space:nowrap;">支持真人视频一键转 3D素白模 / 主体深度 / 全场景深度 / 骨骼</span>
+        <span style="font-size:14.5px;font-weight:900;color:#f3e8ff;white-space:nowrap;">🕺 1. 动作/白模视频 &lt;Video 1&gt; 与多参考图 &lt;Picture 1~4&gt;</span>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;">
         <button type="button" onclick="openWhiteModelLibraryModal()" style="height:28px;padding:0 10px;font-size:11.5px;font-weight:800;border-radius:7px;border:1px solid rgba(192,132,252,0.75);background:linear-gradient(135deg,rgba(147,51,234,0.34),rgba(56,189,248,0.22));color:#f3e8ff;cursor:pointer;white-space:nowrap;" title="打开本地 + 20TB 云盘同步的永久白模动作库，一键点选复用">🗿 从白模库选</button>
@@ -4916,19 +5076,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div id="ref2vaMainSplitGrid" style="display:grid;grid-template-columns:minmax(0,0.82fr) minmax(0,1.18fr);gap:12px;align-items:stretch;">
-      <!-- 列 2：<Video 1> 动作源视频 + 剪辑截取 + 4模式一键转白模/深度/骨骼预览器 -->
-      <div style="padding:9px 10px;border-radius:10px;background:rgba(2,6,23,0.88);border:1.5px solid rgba(168,85,247,0.55);display:flex;flex-direction:column;gap:6px;min-width:0;">
+    <!-- 上半区：左右等高纯素材双栏 -->
+    <div id="ref2vaMainSplitGrid" style="display:grid;grid-template-columns:minmax(0,0.88fr) minmax(0,1.12fr);gap:12px;align-items:stretch;">
+      <!-- 左栏：<Video 1> 动作源视频 + 白模预览 + 截取/模式/自动分段 -->
+      <div style="padding:9px 10px;border-radius:10px;background:rgba(2,6,23,0.88);border:1.5px solid rgba(168,85,247,0.55);display:flex;flex-direction:column;gap:7px;min-width:0;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;">
-          <span style="font-size:11.5px;font-weight:900;color:#e9d5ff;white-space:nowrap;">🎞️ &lt;Video 1&gt; 动作/白模视频</span>
+          <span style="font-size:12px;font-weight:900;color:#e9d5ff;white-space:nowrap;">🎞️ &lt;Video 1&gt; 动作/白模视频</span>
           <div style="display:flex;align-items:center;gap:4px;min-width:0;">
             <span id="ref2vaVideoMetaBadge" style="font-size:10px;color:#c4b5fd;font-family:'SF Mono',Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">未选择视频</span>
             <button type="button" onclick="clearRef2vaVideo()" style="padding:1px 5px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;flex-shrink:0;">✕</button>
           </div>
         </div>
 
-        <!-- 紧凑视频预览盒：未生成预处理预览时只显示单框，生成后自动展开双框对比 -->
-        <div id="ref2vaVideoGrid" style="display:grid;grid-template-columns:1fr;gap:8px;">
+        <!-- 加大视频预览区 (204px)：未生成预处理预览时单框，生成后双框对比 -->
+        <div id="ref2vaVideoGrid" style="display:grid;grid-template-columns:1fr;gap:8px;flex:1 1 auto;">
           <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
             <div style="font-size:10px;font-weight:700;color:#94a3b8;display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:nowrap;">
               <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">① 源视频 / 现成白模</span>
@@ -4938,14 +5099,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <label for="inpRef2vaVideo" style="color:#c084fc;cursor:pointer;font-weight:800;white-space:nowrap;">📤 选视频</label>
               </div>
             </div>
-            <div onclick="if(!ref2vaSrcVideoB64)document.getElementById('inpRef2vaVideo').click();" ondragover="event.preventDefault();this.style.borderColor='#c084fc';" ondragleave="event.target===this&&(this.style.borderColor='#7e22ce');" ondrop="event.preventDefault();this.style.borderColor='#7e22ce';if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaVideoFileObj(event.dataTransfer.files[0]);" style="position:relative;height:164px;border-radius:8px;border:1.5px dashed #7e22ce;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <div onclick="if(!ref2vaSrcVideoB64)document.getElementById('inpRef2vaVideo').click();" ondragover="event.preventDefault();this.style.borderColor='#c084fc';" ondragleave="event.target===this&&(this.style.borderColor='#7e22ce');" ondrop="event.preventDefault();this.style.borderColor='#7e22ce';if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaVideoFileObj(event.dataTransfer.files[0]);" style="position:relative;flex:1 1 204px;min-height:204px;border-radius:8px;border:1.5px dashed #7e22ce;background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
               <video id="ref2vaSrcVideoPreview" controls muted playsinline style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;"></video>
               <div id="ref2vaSrcVideoEmpty" style="text-align:center;color:#94a3b8;font-size:11px;padding:10px;">
-                <div style="font-size:22px;margin-bottom:3px;">🎥</div>
+                <div style="font-size:24px;margin-bottom:4px;">🎥</div>
                 <div style="color:#e9d5ff;font-weight:800;">点击或拖入 MP4 / MOV（可选）</div>
-                <div style="font-size:10px;color:#64748b;margin-top:2px;">真人视频可点下方「⚡ 生成预览」转白模；现成白模直接用</div>
+                <div style="font-size:10px;color:#64748b;margin-top:3px;">真人视频点下方「⚡ 生成预览」转白模/骨骼；现成白模直接用</div>
               </div>
-              <input type="file" id="inpRef2vaVideo" accept="video/*" style="display:none;" onchange="onRef2vaVideoFileSelect(this)">
+              <input type="file" id="inpRef2vaVideo" accept="video/*" style="display:none;" onclick="event.stopPropagation()" onchange="onRef2vaVideoFileSelect(this)">
             </div>
           </div>
 
@@ -4954,8 +5115,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <span id="ref2vaGuideTitleLbl" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">② 白模/深度引导预览</span>
               <a id="ref2vaGuideDownloadLink" href="#" download style="display:none;color:#34d399;font-weight:800;text-decoration:none;white-space:nowrap;">⬇️ 下载</a>
             </div>
-            <div style="position:relative;height:164px;border-radius:8px;border:1.5px solid #334155;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden;">
-              <video id="ref2vaGuideVideoPreview" controls muted loop playsinline style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;"></video>
+            <div style="position:relative;flex:1 1 204px;min-height:204px;border-radius:8px;border:1.5px solid #334155;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden;">
+              <video id="ref2vaGuideVideoPreview" controls muted loop playsinline onloadedmetadata="try{if(this.paused&&isFinite(this.duration)&&this.duration>0.5&&this.currentTime<0.05){this.currentTime=Math.min(1.5,this.duration*0.2);}}catch(e){}" style="display:none;width:100%;height:100%;object-fit:contain;background:#020617;"></video>
               <div id="ref2vaGuideVideoEmpty" style="text-align:center;color:#64748b;font-size:11px;padding:10px;line-height:1.5;">
                 <div style="font-size:20px;margin-bottom:3px;">🗿</div>
                 <div style="color:#cbd5e1;font-weight:700;">白模/深度预览</div>
@@ -4964,63 +5125,81 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- 剪辑片段截取 + 音轨/时长开关 -->
+        <!-- 紧凑控制 1 行：截取 + 自动时长 + 微调 -->
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:5px 7px;border-radius:7px;background:#0f172a;border:1px solid #334155;font-size:10.5px;">
           <div style="display:flex;align-items:center;gap:4px;">
             <span style="color:#94a3b8;font-weight:700;">✂️ 截取:</span>
-            <input id="inpRef2vaStartSec" type="number" min="0" step="0.5" value="0" style="width:44px;padding:2px 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:10.5px;text-align:center;">
+            <input id="inpRef2vaStartSec" type="number" min="0" step="0.5" value="0" oninput="_syncRef2vaAutoDurationUI()" style="width:44px;padding:2px 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:10.5px;text-align:center;">
             <span style="color:#64748b;">~</span>
-            <input id="inpRef2vaEndSec" type="number" min="0" step="0.5" value="0" placeholder="全长" title="填 0 表示自动截取至视频结尾（最长 10 秒 / 243 帧）" style="width:44px;padding:2px 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:10.5px;text-align:center;">
+            <input id="inpRef2vaEndSec" type="number" min="0" step="0.5" value="0" placeholder="全长" oninput="_syncRef2vaAutoDurationUI()" title="填 0 表示全片（超 10.5 秒自动启用分段拼接）" style="width:44px;padding:2px 4px;border-radius:5px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:10.5px;text-align:center;">
             <span style="color:#64748b;">秒</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
-            <label title="开启后保留原视频中的 BGM / 节奏音乐输入 Ref2VA (video_audio)；关闭则让 H3 原生重配环境音与配乐" style="display:inline-flex;align-items:center;gap:3px;color:#fde68a;font-weight:700;cursor:pointer;user-select:none;white-space:nowrap;">
-              <input type="checkbox" id="chkRef2vaKeepAudio" style="width:12px;height:12px;accent-color:#f59e0b;margin:0;">
-              <span>🎵 留原BGM</span>
-            </label>
+            <input type="checkbox" id="chkRef2vaKeepAudio" style="display:none;">
             <label title="开启后自动按参考视频帧数对齐生成时长（17n+5 帧），保证动作 1:1 严丝合缝" style="display:inline-flex;align-items:center;gap:3px;color:#6ee7b7;font-weight:700;cursor:pointer;user-select:none;white-space:nowrap;">
-              <input type="checkbox" id="chkRef2vaMatchDur" checked style="width:12px;height:12px;accent-color:#10b981;margin:0;">
+              <input type="checkbox" id="chkRef2vaMatchDur" checked onchange="_syncRef2vaAutoDurationUI()" style="width:12px;height:12px;accent-color:#10b981;margin:0;">
               <span>⏱️ 自动时长</span>
             </label>
+            <button type="button" id="btnToggleRef2vaClayTweaks" onclick="toggleRef2vaClayTweaks()" style="padding:1px 6px;border-radius:5px;border:1px solid #475569;background:#020617;color:#cbd5e1;font-size:10px;font-weight:700;cursor:pointer;white-space:nowrap;" title="展开或收起白模平滑度、裁边去水印、动作自由度与身材比例防压矮设置">⚙️ 微调 ▾</button>
           </div>
         </div>
 
-        <!-- 4 模式预处理选择 + 生成预览按钮 -->
+        <!-- 紧凑控制 2 行：引导模式 + 生成预览 -->
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap;">
           <select id="selRef2vaGuideMode" style="flex:1;min-width:0;height:29px;padding:0 6px;border-radius:7px;border:1px solid #a855f7;background:#1e1b4b;color:#f3e8ff;font-size:11px;font-weight:700;cursor:pointer;">
             <option value="clay" selected>🗿 转 3D 素白模 (立体白模 · 换人换装最稳推荐)</option>
             <option value="subject_depth">🖤 转主体深度 (纯黑背景 · 换场景最干净)</option>
             <option value="full_depth">🌫️ 转全场景深度 (保留原片运镜与空间布局)</option>
-            <option value="pose">🦴 转骨骼姿态 (极速舞蹈/手势骨架)</option>
+            <option value="pose">🦴 转骨骼姿态 (极速舞蹈/手势骨架 · 防原衣显胖)</option>
             <option value="raw">🎞️ 直接使用原视频 / 现成白模 (免转换)</option>
           </select>
-          <button type="button" id="btnRef2vaPreprocess" onclick="runRef2vaGuidePreprocess()" style="height:29px;padding:0 9px;border-radius:7px;border:1px solid #c084fc;background:linear-gradient(135deg,#9333ea,#6366f1);color:#ffffff;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;flex-shrink:0;">⚡ 生成预览</button>
+          <button type="button" id="btnRef2vaPreprocess" onclick="runRef2vaGuidePreprocess()" style="height:29px;padding:0 10px;border-radius:7px;border:1px solid #c084fc;background:linear-gradient(135deg,#9333ea,#6366f1);color:#ffffff;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap;flex-shrink:0;">⚡ 生成预览</button>
           <button type="button" id="btnRef2vaUseRawToggle" onclick="clearRef2vaPreprocessedGuide()" style="display:none;height:29px;padding:0 8px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:10.5px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="清除已转换的白模预览，改用源视频直接作为 <Video 1>">↺ 用源视频</button>
         </div>
 
-        <!-- 云端白模细节微调：平滑度 / 去水印裁边 / 动作自由度 -->
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;">
-          <select id="selRef2vaSmoothness" title="控制 3D 素白模表面平滑程度：选柔和去衣褶最不容易粘连原视频衣服纹路" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
+        <!-- 可折叠微调抽屉（平滑 / 裁边 / 自由度 / 身材比例防压矮） -->
+        <div id="ref2vaClayTweaksDrawer" style="display:none;grid-template-columns:1fr 1fr;gap:5px;">
+          <select id="selRef2vaSmoothness" onchange="_syncRef2vaClayTweaksBadge()" title="控制 3D 素白模表面平滑程度：选柔和去衣褶最不容易粘连原视频衣服纹路" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
             <option value="balanced" selected>🗿 白模平滑: 标准均衡</option>
             <option value="soft">🫧 柔和去衣褶 (换装最稳)</option>
             <option value="detail">🔍 精细保留衣褶细节</option>
           </select>
-          <select id="selRef2vaCropMode" title="转白模前在云端先裁掉平台黑边或边角水印，避免把水印转进白模" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
+          <select id="selRef2vaCropMode" onchange="_syncRef2vaClayTweaksBadge()" title="转白模前在云端先裁掉平台黑边或边角水印，避免把水印转进白模" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
             <option value="none" selected>✂️ 裁边去水印: 不裁边</option>
             <option value="auto_black">⬛ 自动去黑边</option>
             <option value="trim_6pct">✂️ 四周裁6% (去抖音/X水印)</option>
             <option value="trim_10pct">✂️ 四周强裁10%</option>
           </select>
-          <select id="selRef2vaFreedom" title="控制 Ref2VA 跟随白模的严格程度" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
+          <select id="selRef2vaFreedom" onchange="_syncRef2vaClayTweaksBadge();if(typeof _maybeAutoRefreshRef2vaPrompt==='function')_maybeAutoRefreshRef2vaPrompt();" title="控制 Ref2VA 跟随白模的严格程度（换装强烈建议选严格卡拍锁动作，防服装压矮）" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
             <option value="strict" selected>🔒 严格卡拍锁动作</option>
             <option value="natural">🌊 适度自然发挥</option>
           </select>
+          <select id="selRef2vaBodyProportion" onchange="_syncRef2vaClayTweaksBadge();if(typeof _maybeAutoRefreshRef2vaPrompt==='function')_maybeAutoRefreshRef2vaPrompt();" title="防止 P2 服装人台/平铺图把身高和头身比压矮变形（自动注入智能填词提示词）" style="height:25px;padding:0 5px;border-radius:6px;border:1px solid rgba(16,185,129,0.5);background:#0f172a;color:#a7f3d0;font-size:10px;font-weight:700;cursor:pointer;min-width:0;">
+            <option value="lock_video" selected>📏 身材比例: 锁白模原比例·防压矮</option>
+            <option value="tall_slender">✨ 高挑修长 (175+大长腿·8头身)</option>
+            <option value="model_slim">💃 纤细超模比例 (长腿小头)</option>
+          </select>
+        </div>
+
+        <!-- 超 10 秒长视频自动分段连拍 + 无缝拼接提示条（视频 > 10.5s 自动显示） -->
+        <div id="ref2vaLongSplitRow" style="display:none;padding:5px 8px;border-radius:7px;background:linear-gradient(135deg,rgba(16,185,129,0.14),rgba(147,51,234,0.16));border:1px solid rgba(52,211,153,0.52);align-items:center;justify-content:space-between;gap:6px;">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:800;color:#a7f3d0;cursor:pointer;user-select:none;min-width:0;line-height:1.35;">
+            <input type="checkbox" id="chkRef2vaAutoLongSplit" checked onchange="_updateRef2vaLongSplitUI()" style="width:13px;height:13px;accent-color:#10b981;margin:0;flex-shrink:0;">
+            <span id="ref2vaLongSplitLabel">🎬 长视频自动分段拼接：自动拆段转白模生成并无缝拼回完整原声视频</span>
+          </label>
+        </div>
+        <div id="ref2vaLongSplitBanner" style="display:none;padding:6px 8px;border-radius:7px;background:rgba(6,78,59,0.52);border:1px solid rgba(16,185,129,0.68);align-items:center;justify-content:space-between;gap:8px;">
+          <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;">
+            <span id="ref2vaLongSplitLiveTxt" style="font-size:10.5px;font-weight:800;color:#ecfdf5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🎬 正在分段生成长视频...</span>
+            <div class="progress-bar" style="height:4px;background:#020617;"><div id="ref2vaLongSplitBar" class="progress-fill green" style="width:5%;"></div></div>
+          </div>
+          <button type="button" onclick="stopRef2vaLongSplitRun()" style="height:22px;padding:0 8px;border-radius:5px;border:1px solid #ef4444;background:rgba(239,68,68,0.22);color:#fca5a5;font-size:10px;font-weight:800;cursor:pointer;white-space:nowrap;flex-shrink:0;">🛑 停止分段</button>
         </div>
         <div id="ref2vaGuideStatusText" style="font-size:10.5px;color:#c4b5fd;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="上传任意真人跳舞/动作视频后点「⚡ 生成预览」（约 3~6 秒）即可去掉原视频人物颜值/服饰/背景干扰；现成白模直接用">💡 上传真人视频可点「⚡ 生成预览」转白模；现成白模直接用</div>
       </div>
 
-      <!-- 列 3：<Picture 1> ~ <Picture 3> 默认 1×3 紧凑竖卡（+ 可选展开 P4 补充图）+ 一键 Ref2VA 提示词模板 -->
-      <div style="padding:9px 10px;border-radius:10px;background:rgba(2,6,23,0.88);border:1.5px solid rgba(56,189,248,0.5);display:flex;flex-direction:column;gap:6px;min-width:0;">
+      <!-- 右栏：纯粹的高大参考图槽 (<Picture 1~3>，可选展开 P4)，高度与左栏完美对齐 -->
+      <div style="padding:9px 10px;border-radius:10px;background:rgba(2,6,23,0.88);border:1.5px solid rgba(56,189,248,0.5);display:flex;flex-direction:column;gap:7px;min-width:0;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;">
           <span style="font-size:12px;font-weight:900;color:#bae6fd;white-space:nowrap;">🖼️ 多参考图槽 (&lt;Picture 1~4&gt;)</span>
           <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
@@ -5029,105 +5208,246 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div id="ref2vaPicsGrid" style="display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:7px;flex:1 1 auto;min-height:178px;">
+        <div id="ref2vaPicsGrid" style="display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:8px;flex:1 1 auto;min-height:260px;">
           <!-- <Picture 1> 主体角色 -->
-          <div style="padding:6px;border-radius:8px;background:#0f172a;border:1px solid rgba(192,132,252,0.5);display:flex;flex-direction:column;min-width:0;min-height:0;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:4px;min-width:0;flex-shrink:0;">
-              <span title="&lt;Picture 1&gt; 主角" style="font-size:10.5px;font-weight:800;color:#e9d5ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P1 🧑主角</span>
+          <div style="padding:7px;border-radius:8px;background:#0f172a;border:1px solid rgba(192,132,252,0.5);display:flex;flex-direction:column;min-width:0;min-height:0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:5px;min-width:0;flex-shrink:0;">
+              <span title="&lt;Picture 1&gt; 主角" style="font-size:11px;font-weight:800;color:#e9d5ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P1 🧑主角</span>
               <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
-                <button type="button" onclick="openCc0PortraitGalleryModal('REF2VA_PIC_0', 'portrait')" style="padding:1px 5px;font-size:9.5px;font-weight:800;border-radius:4px;border:1px solid #c084fc;background:rgba(192,132,252,0.2);color:#e9d5ff;cursor:pointer;white-space:nowrap;" title="从内置 1,499 张高清演员正脸库点选填入 <Picture 1>">脸库</button>
-                <button type="button" onclick="clearRef2vaImgSlot(0)" style="padding:1px 4px;font-size:9.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;">✕</button>
+                <button type="button" onclick="openCc0PortraitGalleryModal('REF2VA_PIC_0', 'portrait')" style="padding:1px 6px;font-size:10px;font-weight:800;border-radius:4px;border:1px solid #c084fc;background:rgba(192,132,252,0.2);color:#e9d5ff;cursor:pointer;white-space:nowrap;" title="从内置 1,499 张高清演员正脸库点选填入 <Picture 1>">脸库</button>
+                <button type="button" onclick="clearRef2vaImgSlot(0)" style="padding:1px 4px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;">✕</button>
               </div>
             </div>
-            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(0,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:156px;max-height:220px;border-radius:6px;border:1px dashed #7e22ce;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(0,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:220px;border-radius:7px;border:1px dashed #7e22ce;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
               <img id="ref2vaPicPreview0" style="display:none;width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;">
-              <div id="ref2vaPicEmpty0" style="text-align:center;color:#94a3b8;font-size:10.5px;padding:6px;line-height:1.4;">🧑<br>点击或拖入<br>主角照</div>
+              <div id="ref2vaPicEmpty0" style="text-align:center;color:#94a3b8;font-size:11px;padding:8px;line-height:1.5;">🧑<br>点击或拖入<br>主角照</div>
               <input type="file" id="inpRef2vaPic0" accept="image/*" style="display:none;" onchange="onRef2vaImgFileChange(0, this)">
             </label>
           </div>
 
           <!-- <Picture 2> 服装/背面 -->
-          <div style="padding:6px;border-radius:8px;background:#0f172a;border:1px solid rgba(244,114,182,0.5);display:flex;flex-direction:column;min-width:0;min-height:0;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:4px;min-width:0;flex-shrink:0;">
-              <span title="&lt;Picture 2&gt; 服装" style="font-size:10.5px;font-weight:800;color:#fbcfe8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P2 👗服装</span>
+          <div style="padding:7px;border-radius:8px;background:#0f172a;border:1px solid rgba(244,114,182,0.5);display:flex;flex-direction:column;min-width:0;min-height:0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:5px;min-width:0;flex-shrink:0;">
+              <span title="&lt;Picture 2&gt; 服装" style="font-size:11px;font-weight:800;color:#fbcfe8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P2 👗服装</span>
               <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
-                <button type="button" onclick="openCc0PortraitGalleryModal('REF2VA_PIC_1', 'costume')" style="padding:1px 5px;font-size:9.5px;font-weight:800;border-radius:4px;border:1px solid #f472b6;background:rgba(236,72,153,0.2);color:#fbcfe8;cursor:pointer;white-space:nowrap;" title="从内置 2,727 套服装库点选填入 <Picture 2>">衣库</button>
-                <button type="button" onclick="clearRef2vaImgSlot(1)" style="padding:1px 4px;font-size:9.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;">✕</button>
+                <button type="button" onclick="openCc0PortraitGalleryModal('REF2VA_PIC_1', 'costume')" style="padding:1px 6px;font-size:10px;font-weight:800;border-radius:4px;border:1px solid #f472b6;background:rgba(236,72,153,0.2);color:#fbcfe8;cursor:pointer;white-space:nowrap;" title="从内置 2,727 套服装库点选填入 <Picture 2>">衣库</button>
+                <button type="button" onclick="clearRef2vaImgSlot(1)" style="padding:1px 4px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;">✕</button>
               </div>
             </div>
-            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(1,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:156px;max-height:220px;border-radius:6px;border:1px dashed #be185d;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(1,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:220px;border-radius:7px;border:1px dashed #be185d;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
               <img id="ref2vaPicPreview1" style="display:none;width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;">
-              <div id="ref2vaPicEmpty1" style="text-align:center;color:#94a3b8;font-size:10.5px;padding:6px;line-height:1.4;">👗<br>可选：服装<br>或背面图</div>
+              <div id="ref2vaPicEmpty1" style="text-align:center;color:#94a3b8;font-size:11px;padding:8px;line-height:1.5;">👗<br>可选：服装<br>或背面图</div>
               <input type="file" id="inpRef2vaPic1" accept="image/*" style="display:none;" onchange="onRef2vaImgFileChange(1, this)">
             </label>
           </div>
 
           <!-- <Picture 3> 场景背景 -->
-          <div style="padding:6px;border-radius:8px;background:#0f172a;border:1px solid rgba(16,185,129,0.5);display:flex;flex-direction:column;min-width:0;min-height:0;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:4px;min-width:0;flex-shrink:0;">
-              <span title="&lt;Picture 3&gt; 场景背景" style="font-size:10.5px;font-weight:800;color:#a7f3d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P3 🏞️场景</span>
-              <button type="button" onclick="clearRef2vaImgSlot(2)" style="padding:1px 4px;font-size:9.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;flex-shrink:0;">✕</button>
+          <div style="padding:7px;border-radius:8px;background:#0f172a;border:1px solid rgba(16,185,129,0.5);display:flex;flex-direction:column;min-width:0;min-height:0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:5px;min-width:0;flex-shrink:0;">
+              <span title="&lt;Picture 3&gt; 场景背景" style="font-size:11px;font-weight:800;color:#a7f3d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P3 🏞️场景</span>
+              <button type="button" onclick="clearRef2vaImgSlot(2)" style="padding:1px 4px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;flex-shrink:0;">✕</button>
             </div>
-            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(2,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:156px;max-height:220px;border-radius:6px;border:1px dashed #059669;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(2,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:220px;border-radius:7px;border:1px dashed #059669;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
               <img id="ref2vaPicPreview2" style="display:none;width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;">
-              <div id="ref2vaPicEmpty2" style="text-align:center;color:#94a3b8;font-size:10.5px;padding:6px;line-height:1.4;">🏞️<br>可选：目标<br>实景图</div>
+              <div id="ref2vaPicEmpty2" style="text-align:center;color:#94a3b8;font-size:11px;padding:8px;line-height:1.5;">🏞️<br>可选：目标<br>实景图</div>
               <input type="file" id="inpRef2vaPic2" accept="image/*" style="display:none;" onchange="onRef2vaImgFileChange(2, this)">
             </label>
           </div>
 
           <!-- <Picture 4> 补充参考（默认折叠，点右上角 + P4 补充图 或导入4图时自动展开） -->
-          <div id="ref2vaPicSlotWrap3" style="display:none;padding:6px;border-radius:8px;background:#0f172a;border:1px solid rgba(56,189,248,0.5);flex-direction:column;min-width:0;min-height:0;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:4px;min-width:0;flex-shrink:0;">
-              <span title="&lt;Picture 4&gt; 道具/补充" style="font-size:10.5px;font-weight:800;color:#bae6fd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P4 ✨补充</span>
-              <button type="button" onclick="clearRef2vaImgSlot(3)" style="padding:1px 4px;font-size:9.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;flex-shrink:0;">✕</button>
+          <div id="ref2vaPicSlotWrap3" style="display:none;padding:7px;border-radius:8px;background:#0f172a;border:1px solid rgba(56,189,248,0.5);flex-direction:column;min-width:0;min-height:0;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:3px;margin-bottom:5px;min-width:0;flex-shrink:0;">
+              <span title="&lt;Picture 4&gt; 道具/补充" style="font-size:11px;font-weight:800;color:#bae6fd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">P4 ✨补充</span>
+              <button type="button" onclick="clearRef2vaImgSlot(3)" style="padding:1px 4px;font-size:10px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;flex-shrink:0;">✕</button>
             </div>
-            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(3,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:156px;max-height:220px;border-radius:6px;border:1px dashed #0284c7;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
+            <label ondragover="event.preventDefault();" ondrop="event.preventDefault();if(event.dataTransfer&&event.dataTransfer.files&&event.dataTransfer.files[0])handleRef2vaImgFileObj(3,event.dataTransfer.files[0]);" style="position:relative;flex:1 1 0;min-height:220px;border-radius:7px;border:1px dashed #0284c7;background:#020617;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;overflow:hidden;">
               <img id="ref2vaPicPreview3" style="display:none;width:100%;height:100%;max-width:100%;max-height:100%;object-fit:contain;">
-              <div id="ref2vaPicEmpty3" style="text-align:center;color:#94a3b8;font-size:10.5px;padding:6px;line-height:1.4;">✨<br>可选：道具<br>或侧脸图</div>
+              <div id="ref2vaPicEmpty3" style="text-align:center;color:#94a3b8;font-size:11px;padding:8px;line-height:1.5;">✨<br>可选：道具<br>或侧脸图</div>
               <input type="file" id="inpRef2vaPic3" accept="image/*" style="display:none;" onchange="onRef2vaImgFileChange(3, this)">
             </label>
           </div>
         </div>
+      </div>
+    </div>
 
-        <!-- 一键 Ref2VA 智能提示词模板 + 外站词一键转 H3 规范 -->
-        <div style="padding:6px 8px;border-radius:7px;background:rgba(15,23,42,0.92);border:1px dashed rgba(168,85,247,0.48);display:flex;flex-direction:column;gap:4px;">
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            <span style="font-size:10.5px;font-weight:800;color:#d8b4fe;white-space:nowrap;">⚡ 一键填词模板:</span>
-            <button type="button" onclick="applyRef2vaPromptTemplate('clay_swap')" style="padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid rgba(192,132,252,0.5);background:rgba(168,85,247,0.18);color:#f3e8ff;cursor:pointer;" title="按当前上传的 <Picture 1~4> 自动防冲突编排白模换人/换装/换景提示词">🗿 白模换真人</button>
-            <button type="button" onclick="applyRef2vaPromptTemplate('vfx_clay')" style="padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid rgba(251,146,60,0.6);background:rgba(234,88,12,0.2);color:#ffedd5;cursor:pointer;" title="适合自带火焰/粒子/光效/烟雾的白模视频：严格保留特效时机并强化人物衣物与场景受光反射">🔥 特效白模复刻</button>
-            <button type="button" onclick="applyRef2vaPromptTemplate('depth_scene')" style="padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid rgba(16,185,129,0.5);background:rgba(16,185,129,0.16);color:#a7f3d0;cursor:pointer;" title="自动识别深度图或白模，防图1与图2服装冲突，重点融合 <Picture 3> 实景光影投影">🖤 深度换人+换景</button>
-            <button type="button" onclick="applyRef2vaPromptTemplate('outfit_dance')" style="padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid rgba(244,114,182,0.5);background:rgba(236,72,153,0.16);color:#fbcfe8;cursor:pointer;" title="高动态卡拍跟跳：强调 <Picture 1> 锁脸、<Picture 2> 衣裙物理摆动与全身完整构图">👗 换装跟跳</button>
-            <button type="button" onclick="applyRef2vaPromptTemplate('multi_img')" style="padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid rgba(251,191,36,0.55);background:rgba(245,158,11,0.18);color:#fde68a;cursor:pointer;" title="不传引导视频，直接把 <Picture 1~4> 多图融合成电影感实拍视频">🖼️ 纯多图融合</button>
-            <button type="button" onclick="applyRef2vaPromptTemplate('cinema_raw')" style="padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid rgba(56,189,248,0.5);background:rgba(56,189,248,0.16);color:#bae6fd;cursor:pointer;" title="电影实拍质感：自动兼容有/无参考视频与多参考图槽位">🎥 电影实拍</button>
-            <span style="color:#334155;font-size:11px;user-select:none;">|</span>
-            <button type="button" onclick="convertExternalPromptToRef2va()" style="padding:3px 8px;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid rgba(251,146,60,0.75);background:linear-gradient(135deg,rgba(234,88,12,0.34),rgba(147,51,234,0.32));color:#fff7ed;cursor:pointer;white-space:nowrap;" title="把粘贴的 Wan3 / RunningHub / 可灵 / 𝕏 提示词一键清洗废话、转 <Video 1>/<Picture N>、按当前人/衣/景槽位自动重映射并处理静音冲突（框空时自动读剪贴板）">🪄 外站词转 H3</button>
-            <button type="button" id="btnRef2vaPromptUndo" onclick="undoRef2vaPromptChange()" style="display:none;padding:3px 7px;font-size:10.5px;font-weight:700;border-radius:5px;border:1px solid #475569;background:rgba(30,41,59,0.9);color:#cbd5e1;cursor:pointer;white-space:nowrap;" title="撤销上一次一键填词或外站词转换，还原之前内容">↩ 撤销</button>
-          </div>
-          <div id="ref2vaPromptAssistHint" style="display:none;font-size:10.5px;line-height:1.4;color:#a7f3d0;padding:3px 7px;border-radius:5px;background:rgba(2,6,23,0.75);border:1px solid rgba(16,185,129,0.3);"></div>
+    <!-- 下半区：通栏单排统一控制条（智能填词 + 外站词转换 + 原声BGM + 远景锁脸 + 自动挂机） -->
+    <div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">
+      <div style="padding:7px 10px;border-radius:9px;background:rgba(15,23,42,0.95);border:1px solid rgba(168,85,247,0.42);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <!-- 左段：场景填词与外站词转换 -->
+        <div style="display:flex;align-items:center;gap:6px;flex:1 1 360px;min-width:0;flex-wrap:wrap;">
+          <select id="selRef2vaPromptTemplate" onchange="applyRef2vaPromptTemplate(this.value)" style="flex:1;min-width:180px;max-width:290px;height:28px;padding:0 8px;border-radius:6px;border:1px solid rgba(192,132,252,0.55);background:#020617;color:#f3e8ff;font-size:11.5px;font-weight:700;cursor:pointer;" title="切换场景模板后会立刻按当前 P1~P4 槽位自动防冲突编排提示词">
+            <option value="clay_swap" selected>🗿 白模换真人（默认·通用换人换装换景）</option>
+            <option value="outfit_dance">👗 换装跟跳（舞蹈/大幅动作卡拍）</option>
+            <option value="depth_scene">🖤 深度换人+换景（主体深度/强换实景）</option>
+            <option value="vfx_clay">🔥 特效白模复刻（保留火焰/粒子/光效）</option>
+            <option value="multi_img">🖼️ 纯多图融合（无参考视频）</option>
+            <option value="cinema_raw">🎥 电影实拍（自然运镜质感）</option>
+          </select>
+          <button type="button" onclick="applyRef2vaPromptTemplate((document.getElementById('selRef2vaPromptTemplate')||{}).value||'clay_swap')" style="height:28px;padding:0 10px;font-size:11px;font-weight:800;border-radius:6px;border:1px solid rgba(192,132,252,0.68);background:linear-gradient(135deg,rgba(147,51,234,0.34),rgba(99,102,241,0.28));color:#f3e8ff;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="按当前上传的 <Video 1> 与 <Picture 1~4> 自动防冲突生成提示词">✨ 按槽位填词</button>
+          <button type="button" onclick="convertExternalPromptToRef2va()" style="height:28px;padding:0 9px;font-size:11px;font-weight:800;border-radius:6px;border:1px solid rgba(251,146,60,0.75);background:linear-gradient(135deg,rgba(234,88,12,0.34),rgba(147,51,234,0.32));color:#fff7ed;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="把粘贴的 Wan3 / RunningHub / 可灵 / 𝕏 提示词一键清洗废话、转 <Video 1>/<Picture N>（框空时自动读剪贴板）">🪄 外站词转 H3</button>
+          <button type="button" id="btnRef2vaPromptUndo" onclick="undoRef2vaPromptChange()" style="display:none;height:28px;padding:0 8px;font-size:11px;font-weight:700;border-radius:6px;border:1px solid #475569;background:rgba(30,41,59,0.9);color:#cbd5e1;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="撤销上一次一键填词或外站词转换">↩ 撤销</button>
         </div>
 
-        <!-- 成片后期流水线 + 同一白模批量换主角连拍 + 拍完自动关机 -->
-        <div style="padding:7px 9px;border-radius:7px;background:#0f172a;border:1px solid #334155;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:10.5px;">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <label title="成片下载后 0.2 秒用 ffmpeg 无损替换回原视频 CD 级原声 BGM（画质零重编码，跳舞卡点最爽）" style="display:inline-flex;align-items:center;gap:4px;color:#fde68a;font-weight:700;cursor:pointer;user-select:none;">
-              <input type="checkbox" id="chkRef2vaMuxOrigBgm" checked style="width:13px;height:13px;accent-color:#f59e0b;margin:0;">
-              <span>🎵 无损回贴原声BGM</span>
-            </label>
-            <label title="成片完成后自动调用内置 PixelAI H3 FaceFix，以 <Picture 1> 人脸精修全身跳舞远景小脸" style="display:inline-flex;align-items:center;gap:4px;color:#6ee7b7;font-weight:700;cursor:pointer;user-select:none;">
-              <input type="checkbox" id="chkRef2vaAutoFaceFix" style="width:13px;height:13px;accent-color:#10b981;margin:0;">
-              <span>🧬 自动远景锁脸</span>
-            </label>
-            <label title="单条或整批全部跑完（含自动2K超分）后自动释放关闭 G4 实例，绝不浪费算力" style="display:inline-flex;align-items:center;gap:4px;color:#fca5a5;font-weight:700;cursor:pointer;user-select:none;">
-              <input type="checkbox" id="chkRef2vaAutoShutdown" style="width:13px;height:13px;accent-color:#ef4444;margin:0;">
-              <span>🛑 拍完自动关机</span>
-            </label>
+        <!-- 右段：原声 BGM + 远景锁脸 + 自动挂机 -->
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0;">
+          <span style="color:#334155;font-size:13px;user-select:none;">|</span>
+          <select id="selRef2vaBgmMode" onchange="syncRef2vaBgmMode()" title="推荐「无损回贴原声BGM」：不额外塞音频Token拖慢推理，出片后0.2秒无损回贴CD级原声BGM" style="height:28px;padding:0 8px;border-radius:6px;border:1px solid rgba(245,158,11,0.55);background:#1e293b;color:#fde68a;font-size:11px;font-weight:700;cursor:pointer;">
+            <option value="mux_only" selected>🎵 无损回贴原声BGM（推荐·更快）</option>
+            <option value="keep_and_mux">🎶 音频输入+无损回贴（强卡点）</option>
+            <option value="none">🔇 不用原声（H3原生重配音）</option>
+          </select>
+          <input type="checkbox" id="chkRef2vaMuxOrigBgm" checked style="display:none;">
+          <input type="checkbox" id="chkRef2vaAutoShutdown" style="display:none;">
+          <label title="成片完成后自动调用内置 PixelAI H3 FaceFix，以 <Picture 1> 人脸精修全身跳舞远景小脸" style="display:inline-flex;align-items:center;gap:4px;color:#6ee7b7;font-size:11px;font-weight:700;cursor:pointer;user-select:none;white-space:nowrap;">
+            <input type="checkbox" id="chkRef2vaAutoFaceFix" style="width:13px;height:13px;accent-color:#10b981;margin:0;">
+            <span>🧬 自动远景锁脸</span>
+          </label>
+          <input type="file" id="inpRef2vaBatchFaces" accept="image/*" multiple style="display:none;" onchange="onRef2vaBatchFacesSelected(this)">
+          <button type="button" id="btnOpenRef2vaAutoBatch" onclick="openRef2vaAutoBatchModal()" style="height:28px;padding:0 12px;font-size:11.5px;font-weight:800;border-radius:7px;border:1px solid rgba(16,185,129,0.75);background:linear-gradient(135deg,rgba(16,185,129,0.3),rgba(56,189,248,0.26));color:#a7f3d0;cursor:pointer;white-space:nowrap;" title="01 同款自动挂机：锁定当前白模动作，批量随机/轮换主角脸库、服装库、多场景自动连拍（绝不自动关机）">🤖 自动挂机</button>
+        </div>
+      </div>
+
+      <div id="ref2vaPromptAssistHint" style="display:none;font-size:10.5px;line-height:1.4;color:#a7f3d0;padding:4px 9px;border-radius:6px;background:rgba(2,6,23,0.78);border:1px solid rgba(16,185,129,0.32);"></div>
+
+      <!-- 🤖 06 自动挂机运行中实时控制条 -->
+      <div id="ref2vaAutoBatchLiveBanner" style="display:none;padding:7px 10px;border-radius:8px;background:linear-gradient(135deg,rgba(6,78,59,0.6),rgba(15,23,42,0.94));border:1px solid rgba(16,185,129,0.65);gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+        <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;">
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+            <span id="r2abLiveBadge" style="font-size:10.5px;font-weight:900;padding:1px 7px;border-radius:999px;background:rgba(16,185,129,0.24);border:1px solid rgba(52,211,153,0.6);color:#6ee7b7;">🤖 白模挂机运行中</span>
+            <span id="r2abLiveText" style="font-size:11.5px;font-weight:800;color:#f8fafc;">准备中...</span>
           </div>
-          <div style="display:flex;align-items:center;gap:5px;">
-            <input type="file" id="inpRef2vaBatchFaces" accept="image/*" multiple style="display:none;" onchange="onRef2vaBatchFacesSelected(this)">
-            <button type="button" onclick="document.getElementById('inpRef2vaBatchFaces').click()" style="padding:3px 8px;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid rgba(56,189,248,0.6);background:rgba(14,165,233,0.2);color:#bae6fd;cursor:pointer;white-space:nowrap;" title="锁定当前白模 <Video 1>，一次选 2~10 张不同主角/穿搭图自动队列连拍">📦 批量换主角连拍</button>
+          <div class="progress-bar" style="height:5px;background:#020617;"><div id="r2abLiveBar" class="progress-fill green" style="width:2%;"></div></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+          <button type="button" id="btnR2abPause" onclick="toggleRef2vaAutoBatchPause()" style="height:25px;padding:0 9px;border-radius:6px;border:1px solid #f59e0b;background:rgba(245,158,11,0.18);color:#fde68a;font-size:11px;font-weight:800;cursor:pointer;">⏸ 暂停</button>
+          <button type="button" onclick="stopRef2vaAutoBatch()" style="height:25px;padding:0 9px;border-radius:6px;border:1px solid #ef4444;background:rgba(239,68,68,0.2);color:#fca5a5;font-size:11px;font-weight:800;cursor:pointer;">🛑 停止挂机</button>
+        </div>
+      </div>
+      <div id="ref2vaBatchQueueBar" style="display:none;padding:6px 8px;border-radius:7px;background:rgba(14,165,233,0.12);border:1px dashed rgba(56,189,248,0.55);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"></div>
+    </div>
+  </div>
+
+  <!-- 🤖 06 · 白模/动作迁移 自动批量挂机弹窗 (01 同款 · 锁定白模自动轮换主角/服装/场景 · 绝不自动关机) -->
+  <div id="ref2vaAutoBatchModal" onclick="if(event.target===this)closeRef2vaAutoBatchModal()" style="display:none;position:fixed;inset:0;z-index:9986;background:rgba(2,6,23,0.84);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:18px;">
+    <div class="card" style="width:100%;max-width:880px;max-height:92vh;overflow-y:auto;margin:0;display:flex;flex-direction:column;gap:12px;border:1.5px solid rgba(16,185,129,0.62);box-shadow:0 24px 60px rgba(0,0,0,0.85);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--border);">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+          <span style="font-size:15.5px;font-weight:900;color:#f8fafc;white-space:nowrap;">🤖 06 白模动作自动批量挂机</span>
+          <span style="font-size:11px;padding:2px 9px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.48);color:#6ee7b7;font-weight:700;white-space:nowrap;">锁当前白模 · 轮换主角/服装/场景 · 自动2K超分与原声回贴 · 绝不关机</span>
+        </div>
+        <button type="button" onclick="closeRef2vaAutoBatchModal()" style="height:28px;padding:0 11px;border-radius:7px;border:1px solid #475569;background:#0f172a;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;">✕ 关闭</button>
+      </div>
+
+      <div id="r2abVideoSourceSummary" style="padding:8px 11px;border-radius:8px;background:rgba(88,28,135,0.22);border:1px solid rgba(168,85,247,0.45);font-size:12px;color:#e9d5ff;font-weight:700;">🎞️ 正在检查当前白模视频源...</div>
+
+      <div style="display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:10px;">
+        <!-- P1 主角策略 -->
+        <div style="padding:10px 11px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(168,85,247,0.5);display:flex;flex-direction:column;gap:7px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+            <span style="font-size:12px;font-weight:900;color:#e9d5ff;">🧑 P1 主角策略</span>
+            <span id="r2abFaceStatus" style="font-size:10px;color:#a7f3d0;font-weight:700;">当前 P1</span>
+          </div>
+          <select id="r2abFaceMode" onchange="onRef2vaAutoBatchConfigChange()" style="width:100%;height:30px;padding:0 7px;border-radius:6px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:11.5px;font-weight:700;">
+            <option value="current" selected>📌 固定当前 P1 主角</option>
+            <option value="multi_upload">📂 上传多张本地主角轮换</option>
+            <option value="catalog_random">🎲 CC0 脸库随机抽取</option>
+          </select>
+          <div id="r2abFaceMultiBox" style="display:none;flex-direction:column;gap:5px;">
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <label for="r2abFaceMultiInput" style="padding:3px 8px;border-radius:5px;border:1px dashed #c084fc;background:rgba(168,85,247,0.16);color:#e9d5ff;font-size:11px;font-weight:800;cursor:pointer;">➕ 选多张主角...</label>
+              <input type="file" id="r2abFaceMultiInput" accept="image/*" multiple style="display:none;" onchange="onRef2vaAutoBatchMultiFiles('face', this)">
+              <button type="button" onclick="clearRef2vaAutoBatchMultiFiles('face')" style="padding:3px 6px;border-radius:5px;border:1px solid #475569;background:transparent;color:#94a3b8;font-size:10.5px;cursor:pointer;">清空</button>
+              <span id="r2abFaceMultiCount" style="font-size:10.5px;color:#94a3b8;">0 张</span>
+            </div>
+            <div id="r2abFaceMultiThumbs" style="display:flex;gap:4px;flex-wrap:wrap;max-height:50px;overflow-y:auto;"></div>
+          </div>
+          <div id="r2abFaceCatalogBox" style="display:none;">
+            <select id="r2abFaceCatalogCat" onchange="onRef2vaAutoBatchConfigChange()" style="width:100%;height:28px;padding:0 6px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11px;">
+              <option value="sec:正脸" selected>👤 仅纯净正脸 (893张·最稳)</option>
+              <option value="all">✨ 全部 1,499 张演员库</option>
+              <option value="sec:生活照">👗 穿搭氛围照 (606张)</option>
+            </select>
           </div>
         </div>
-        <div id="ref2vaBatchQueueBar" style="display:none;padding:6px 8px;border-radius:7px;background:rgba(14,165,233,0.12);border:1px dashed rgba(56,189,248,0.55);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"></div>
+
+        <!-- P2 服装策略 -->
+        <div style="padding:10px 11px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(236,72,153,0.5);display:flex;flex-direction:column;gap:7px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+            <span style="font-size:12px;font-weight:900;color:#fbcfe8;">👗 P2 服装策略</span>
+            <span id="r2abOutfitPool" style="font-size:10px;color:#f9a8d4;font-weight:700;">就绪</span>
+          </div>
+          <select id="r2abOutfitMode" onchange="onRef2vaAutoBatchConfigChange()" style="width:100%;height:30px;padding:0 7px;border-radius:6px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:11.5px;font-weight:700;">
+            <option value="catalog_random" selected>🎲 真人服装库随机换装</option>
+            <option value="catalog_seq">📋 真人服装库顺序遍历</option>
+            <option value="anime_random">🌸 动漫服装库随机</option>
+            <option value="current">📌 固定当前 P2 服装</option>
+            <option value="none">🚫 不换装（留空）</option>
+          </select>
+          <div id="r2abOutfitFilterBox" style="display:flex;gap:5px;align-items:center;">
+            <select id="r2abOutfitCat" onchange="onRef2vaAutoBatchConfigChange()" style="flex:1;min-width:0;height:28px;padding:0 5px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11px;">
+              <option value="all" selected>✨ 全部分类</option>
+              <option value="春季">🌸 春季</option>
+              <option value="夏季">☀️ 夏季</option>
+              <option value="秋季">🍂 秋季</option>
+              <option value="冬季">❄️ 冬季</option>
+              <option value="派对礼服">🥂 派对礼服</option>
+              <option value="泳装">🏖️ 泳装</option>
+              <option value="内衣">🔞 内衣</option>
+              <option value="性感">🔞 性感</option>
+            </select>
+            <label style="display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:700;color:#fca5a5;white-space:nowrap;cursor:pointer;padding:0 5px;height:28px;border-radius:6px;border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);">
+              <input type="checkbox" id="r2abAllowAdult" onchange="onRef2vaAutoBatchConfigChange()" style="width:12px;height:12px;accent-color:#ef4444;margin:0;">
+              <span>🔞18+</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- P3 场景策略 -->
+        <div style="padding:10px 11px;border-radius:10px;background:rgba(15,23,42,0.92);border:1px solid rgba(16,185,129,0.5);display:flex;flex-direction:column;gap:7px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+            <span style="font-size:12px;font-weight:900;color:#a7f3d0;">🏞️ P3 场景策略</span>
+            <span id="r2abSceneStatus" style="font-size:10px;color:#6ee7b7;font-weight:700;">当前 P3</span>
+          </div>
+          <select id="r2abSceneMode" onchange="onRef2vaAutoBatchConfigChange()" style="width:100%;height:30px;padding:0 7px;border-radius:6px;border:1px solid #475569;background:#020617;color:#f8fafc;font-size:11.5px;font-weight:700;">
+            <option value="current" selected>📌 固定当前 P3 场景</option>
+            <option value="multi_upload">📂 上传多张本地场景轮换</option>
+            <option value="none">🚫 不传场景（留空）</option>
+          </select>
+          <div id="r2abSceneMultiBox" style="display:none;flex-direction:column;gap:5px;">
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <label for="r2abSceneMultiInput" style="padding:3px 8px;border-radius:5px;border:1px dashed #34d399;background:rgba(16,185,129,0.16);color:#a7f3d0;font-size:11px;font-weight:800;cursor:pointer;">➕ 选多张场景...</label>
+              <input type="file" id="r2abSceneMultiInput" accept="image/*" multiple style="display:none;" onchange="onRef2vaAutoBatchMultiFiles('scene', this)">
+              <button type="button" onclick="clearRef2vaAutoBatchMultiFiles('scene')" style="padding:3px 6px;border-radius:5px;border:1px solid #475569;background:transparent;color:#94a3b8;font-size:10.5px;cursor:pointer;">清空</button>
+              <span id="r2abSceneMultiCount" style="font-size:10.5px;color:#94a3b8;">0 张</span>
+            </div>
+            <div id="r2abSceneMultiThumbs" style="display:flex;gap:4px;flex-wrap:wrap;max-height:50px;overflow-y:auto;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 数量控制 + 选项 + 操作按钮 -->
+      <div style="padding:10px 12px;border-radius:10px;background:#0f172a;border:1px solid #334155;display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:800;color:#e2e8f0;">🎬 挂机连拍条数:</span>
+            <input type="number" id="r2abTotalCount" min="1" max="50" value="5" oninput="onRef2vaAutoBatchConfigChange()" style="width:62px;height:28px;padding:0 6px;border-radius:6px;border:1px solid #10b981;background:#020617;color:#6ee7b7;font-size:13px;font-weight:800;text-align:center;">
+            <button type="button" class="r2ab-cnt-pill" onclick="setRef2vaAutoBatchCount(3)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">3条</button>
+            <button type="button" class="r2ab-cnt-pill" onclick="setRef2vaAutoBatchCount(5)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #10b981;background:rgba(16,185,129,0.22);color:#6ee7b7;font-size:11.5px;font-weight:700;cursor:pointer;">5条</button>
+            <button type="button" class="r2ab-cnt-pill" onclick="setRef2vaAutoBatchCount(10)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">10条</button>
+            <button type="button" class="r2ab-cnt-pill" onclick="setRef2vaAutoBatchCount(20)" style="height:26px;padding:0 9px;border-radius:6px;border:1px solid #334155;background:#020617;color:#cbd5e1;font-size:11.5px;font-weight:700;cursor:pointer;">20条</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:#cbd5e1;cursor:pointer;">
+            <input type="checkbox" id="r2abAutoPromptRefresh" checked style="width:13px;height:13px;accent-color:#a855f7;margin:0;">
+            <span>✨ 每条自动按当前槽位刷新防冲突提示词</span>
+          </label>
+        </div>
+        <div id="r2abSummaryLine" style="font-size:11.5px;color:#94a3b8;line-height:1.5;"></div>
+        <pre id="r2abRunLog" style="display:none;margin:0;max-height:110px;overflow-y:auto;padding:7px 9px;border-radius:7px;background:#020617;border:1px solid #1e293b;font-size:11px;color:#94a3b8;font-family:'SF Mono',Menlo,monospace;white-space:pre-wrap;"></pre>
+        <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;padding-top:4px;">
+          <button type="button" id="r2abModalPauseBtn" onclick="toggleRef2vaAutoBatchPause()" style="display:none;height:34px;padding:0 14px;border-radius:8px;border:1px solid #f59e0b;background:rgba(245,158,11,0.18);color:#fde68a;font-size:12.5px;font-weight:800;cursor:pointer;">⏸️ 暂停</button>
+          <button type="button" id="r2abModalStopBtn" onclick="stopRef2vaAutoBatch()" style="display:none;height:34px;padding:0 14px;border-radius:8px;border:1px solid #ef4444;background:rgba(239,68,68,0.22);color:#fca5a5;font-size:12.5px;font-weight:800;cursor:pointer;">🛑 停止挂机</button>
+          <button type="button" id="r2abModalStartBtn" onclick="startRef2vaAutoBatchRun()" style="height:36px;padding:0 18px;border-radius:9px;border:1px solid rgba(52,211,153,0.75);background:linear-gradient(135deg,#059669,#0d9488);color:#ffffff;font-size:13px;font-weight:900;cursor:pointer;box-shadow:0 6px 18px rgba(16,185,129,0.35);">🚀 立即开始自动挂机连拍</button>
+        </div>
       </div>
     </div>
   </div>
@@ -5182,7 +5502,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input type="checkbox" id="chkAutoH3SixSection" checked style="width:13px;height:13px;accent-color:#10b981;cursor:pointer;margin:0;">
           <span id="txtAutoH3SixSection">📜 智能H3六段式编译 (自动)</span>
         </label>
-        <button type="button" class="btn-outline" style="height:28px;padding:0 11px;font-size:11.5px;border-radius:7px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()">📋 从上方 Qwen3.8 结果填入四框</button>
+        <button type="button" class="btn-outline" style="height:28px;padding:0 11px;font-size:11.5px;border-radius:7px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()" title="将顶部「🧠 AI大脑」生成的四项提示词填入下方四个框（若尚未生成则自动打开 AI 大脑窗口）">🧠 从 AI 大脑填入四框</button>
         <button type="button" class="btn-outline" style="height:28px;padding:0 11px;font-size:11.5px;border-radius:7px;border-color:rgba(239,68,68,0.45);color:#fca5a5;white-space:nowrap;" onclick="clearAllVideoPrompts()">🗑️ 一键清空四框</button>
       </div>
       <div id="singleBoxActionBtns" style="display:none;align-items:center;gap:6px;flex-wrap:nowrap;flex-shrink:0;">
@@ -5206,7 +5526,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input type="checkbox" id="chkCleanMatteWords" checked style="width:13px;height:13px;accent-color:#10b981;margin:0;cursor:pointer;">
           <span>🛡️ 去磨砂真皮</span>
         </label>
-        <button type="button" class="btn-outline" style="height:26px;padding:0 10px;font-size:11.5px;border-radius:6px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()">📋 从上方 Qwen3.8 填入</button>
+        <button type="button" class="btn-outline" style="height:26px;padding:0 10px;font-size:11.5px;border-radius:6px;border-color:#3b82f6;color:#93c5fd;white-space:nowrap;" onclick="copyChatToVideoPrompt()" title="将顶部「🧠 AI大脑」生成的画面提示词直接填入输入框（若尚未生成则自动打开 AI 大脑窗口）">🧠 从 AI 大脑填入</button>
         <button type="button" onclick="clearSingleVideoPrompt('videoPrompt')" style="height:26px;padding:0 10px;font-size:11.5px;border-radius:6px;border:1px solid var(--border);background:transparent;color:#94a3b8;cursor:pointer;white-space:nowrap;" onmouseover="this.style.color='#fca5a5';this.style.borderColor='rgba(239,68,68,0.45)'" onmouseout="this.style.color='#94a3b8';this.style.borderColor='var(--border)'">✕ 清空</button>
       </div>
     </div>
@@ -5217,7 +5537,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label id="videoPromptBox1Label" style="font-size:12.5px;font-weight:700;color:#94a3b8;margin:0;">1. 主体、构图、光影与风格描述</label>
         <button type="button" onclick="clearSingleVideoPrompt('videoPrompt')" style="padding:2px 8px;font-size:11px;border-radius:5px;border:1px solid var(--border);background:transparent;color:#94a3b8;cursor:pointer;" onmouseover="this.style.color='#fca5a5';this.style.borderColor='rgba(239,68,68,0.45)'" onmouseout="this.style.color='#94a3b8';this.style.borderColor='var(--border)'">✕ 清空</button>
       </div>
-      <textarea id="videoPrompt" rows="4" oninput="if (currentMiniMaxMode === 'image') { const fp = document.getElementById('fusionPropsActionInput'); if (fp) fp.value = this.value; } autoSplitAvatarPromptAndTts(this); if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();" placeholder="描述画面主体、构图、运镜方式、光影与风格..." style="width:100%;min-height:110px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:#1e293b;color:#f8fafc;font-size:13.5px;line-height:1.55;resize:vertical;"></textarea>
+      <textarea id="videoPrompt" rows="4" onpaste="window._userManualResOverride = false; window._lastAutoDetectedResKey = '';" oninput="if (currentMiniMaxMode === 'ref2va') { window._ref2vaPromptWasAuto = false; } if (currentMiniMaxMode === 'image') { const fp = document.getElementById('fusionPropsActionInput'); if (fp) fp.value = this.value; } autoSplitAvatarPromptAndTts(this); if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();" placeholder="描述画面主体、构图、运镜方式、光影与风格..." style="width:100%;min-height:110px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:#1e293b;color:#f8fafc;font-size:13.5px;line-height:1.55;resize:vertical;"></textarea>
     </div>
 
     <!-- 卡片 06 专用：默认折叠空副框（音效/配乐/负面词），一屏直达规格与 LoRA 栏 -->
@@ -5248,16 +5568,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <!-- 框 4 (单独一行)：反向提示词 Negative Prompt（可选，排除低质或多余元素） -->
-    <div id="videoNegBoxWrap">
+    <div id="videoNegBoxWrap" style="margin-top:8px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <label onclick="toggleNegPromptBox()" style="font-size:12.5px;font-weight:700;color:#94a3b8;margin:0;cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px;">
-          <span>4. 反向提示词 Negative Prompt（可选，排除低质或多余元素）</span>
+        <label onclick="toggleNegPromptBox()" style="font-size:12px;font-weight:700;color:#94a3b8;margin:0;cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px;">
           <span id="negArrowIcon" style="font-size:11px;color:#64748b;">▾</span>
+          <span>反向提示词 Negative Prompt（可选）</span>
+          <span id="negPromptStatusHint" style="font-size:11px;color:#64748b;font-weight:500;"></span>
         </label>
-        <button type="button" onclick="clearSingleVideoPrompt('videoNegPrompt')" style="padding:2px 8px;font-size:11px;border-radius:5px;border:1px solid var(--border);background:transparent;color:#94a3b8;cursor:pointer;" onmouseover="this.style.color='#fca5a5';this.style.borderColor='rgba(239,68,68,0.45)'" onmouseout="this.style.color='#94a3b8';this.style.borderColor='var(--border)'">✕ 清空</button>
+        <button type="button" onclick="clearSingleVideoPrompt('videoNegPrompt');if(typeof updateNegPromptHint==='function')updateNegPromptHint();" style="padding:2px 8px;font-size:11px;border-radius:5px;border:1px solid var(--border);background:transparent;color:#94a3b8;cursor:pointer;" onmouseover="this.style.color='#fca5a5';this.style.borderColor='rgba(239,68,68,0.45)'" onmouseout="this.style.color='#94a3b8';this.style.borderColor='var(--border)'">✕ 清空</button>
       </div>
       <div id="negPromptWrap">
-        <textarea id="videoNegPrompt" rows="3" placeholder="例如：low quality, blurry, watermark, text, deformed, bad anatomy, extra limbs, static frame..." style="width:100%;min-height:76px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:#1e293b;color:#f8fafc;font-size:13px;line-height:1.5;resize:vertical;"></textarea>
+        <textarea id="videoNegPrompt" rows="3" oninput="if(typeof updateNegPromptHint==='function')updateNegPromptHint();" placeholder="例如：low quality, blurry, watermark, text, deformed, bad anatomy, extra limbs, static frame..." style="width:100%;min-height:72px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:#1e293b;color:#f8fafc;font-size:13px;line-height:1.5;resize:vertical;"></textarea>
       </div>
     </div>
     </div>
@@ -5282,27 +5603,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="specRowsContainer">
     <!-- 第 1 排横条：分辨率 | 采样步数 | 随机种子 | 批量连抽 (四项一字排开) -->
     <div id="specRow1Grid" style="display:grid;grid-template-columns: 1.3fr 1.15fr 1fr 1.15fr;gap:10px;align-items:center;margin-bottom:10px;">
-      <!-- 1. 视频分辨率 -->
-      <div style="display:flex;align-items:center;gap:8px;background:#1e293b;padding:0 10px;height:38px;box-sizing:border-box;border-radius:9px;border:1px solid var(--border);min-width:0;">
+      <!-- 1. 视频/图片分辨率 -->
+      <div id="resControlWrap" style="display:flex;align-items:center;gap:6px;background:#1e293b;padding:0 10px;height:38px;box-sizing:border-box;border-radius:9px;border:1px solid var(--border);min-width:0;transition:border-color 0.25s,box-shadow 0.25s;">
         <span style="font-size:12px;color:#94a3b8;white-space:nowrap;font-weight:600;flex-shrink:0;">分辨率</span>
-        <select id="videoRes" class="cu-select" style="flex:1;padding:4px 6px;font-size:12.5px;font-weight:700;border:none;background:transparent;text-align:center;text-align-last:center;min-width:0;">
+        <select id="videoRes" class="cu-select" onchange="if (typeof onUserManualVideoResChange === 'function') onUserManualVideoResChange();" style="flex:1;padding:4px 6px;font-size:12.5px;font-weight:700;border:none;background:transparent;text-align:center;text-align-last:center;min-width:0;">
           <option value="832x480" selected>832×480 (16:9 横屏·推荐)</option>
           <option value="480x832">480×832 (9:16 竖屏)</option>
           <option value="1280x720">1280×720 (720P 横屏)</option>
           <option value="720x1280">720×1280 (720P 竖屏)</option>
           <option value="640x640">640×640 (1:1 方形)</option>
         </select>
+        <span id="autoResMatchBadge" title="已根据提示词中的画幅/比例自动同步分辨率（手动更改下拉框可随时覆盖）" style="display:none;align-items:center;height:21px;padding:0 6px;border-radius:5px;border:1px solid rgba(16,185,129,0.5);background:rgba(16,185,129,0.16);color:#6ee7b7;font-size:10.5px;font-weight:700;white-space:nowrap;flex-shrink:0;"></span>
       </div>
 
-      <!-- 2. 采样步数 -->
-      <div id="stepsControlWrap" style="display:flex;align-items:center;gap:8px;background:#1e293b;padding:0 12px;height:38px;box-sizing:border-box;border-radius:9px;border:1px solid var(--border);">
-        <span style="font-size:12px;color:#94a3b8;white-space:nowrap;font-weight:600;">步数</span>
-        <input type="range" id="videoSteps" min="4" max="60" step="1" value="30" oninput="document.getElementById('stepsValLabel').innerText = this.value + ' 步'" style="flex:1;accent-color:#3b82f6;cursor:pointer;min-width:60px;">
-        <span id="stepsValLabel" style="font-size:12.5px;font-weight:700;color:#f8fafc;white-space:nowrap;min-width:36px;text-align:right;">30 步</span>
+      <!-- 2. 采样步数（含 06 白模高步数防呆提醒 + 极速档位切换） -->
+      <div id="stepsControlWrap" style="display:flex;align-items:center;gap:6px;background:#1e293b;padding:0 10px;height:38px;box-sizing:border-box;border-radius:9px;border:1px solid var(--border);min-width:0;">
+        <span style="font-size:12px;color:#94a3b8;white-space:nowrap;font-weight:600;flex-shrink:0;">步数</span>
+        <input type="range" id="videoSteps" min="4" max="60" step="1" value="30" oninput="onVideoStepsSliderInput(this.value)" style="flex:1;accent-color:#3b82f6;cursor:pointer;min-width:48px;">
+        <span id="stepsValLabel" style="font-size:12.5px;font-weight:700;color:#f8fafc;white-space:nowrap;min-width:34px;text-align:right;flex-shrink:0;">30 步</span>
+        <button type="button" id="ref2vaStepsWarnPill" onclick="quickSetRef2vaRecommendedSteps()" style="display:none;padding:2px 6px;border-radius:5px;border:1px solid rgba(251,191,36,0.72);background:rgba(245,158,11,0.22);color:#fde68a;font-size:10px;font-weight:800;cursor:pointer;white-space:nowrap;flex-shrink:0;" title="Ref2VA 超过 35 步耗时大幅增加且画质提升微弱，点击一键切回推荐 28 步">⚡ 切28步</button>
+        <select id="selRef2vaSpeedMode" onchange="if(typeof saveLocalStudioDraftDebounced==='function')saveLocalStudioDraftDebounced();" style="display:none;height:24px;padding:0 4px;border-radius:5px;border:1px solid rgba(168,85,247,0.55);background:#0f172a;color:#e9d5ff;font-size:10.5px;font-weight:700;cursor:pointer;flex-shrink:0;" title="Ref2VA 推理加速档位：自适应参考图分辨率 + TeaCache 残差缓存">
+          <option value="fast">⚡ 极速 (-40%)</option>
+          <option value="balanced" selected>⚖️ 均衡提速</option>
+          <option value="quality">🎨 精修原版</option>
+        </select>
       </div>
 
       <!-- 3. 随机种子 -->
-      <div style="display:flex;align-items:center;gap:8px;background:#1e293b;padding:0 10px;height:38px;box-sizing:border-box;border-radius:9px;border:1px solid var(--border);min-width:0;">
+      <div id="seedControlWrap" style="display:flex;align-items:center;gap:8px;background:#1e293b;padding:0 10px;height:38px;box-sizing:border-box;border-radius:9px;border:1px solid var(--border);min-width:0;">
         <span style="font-size:12px;color:#94a3b8;white-space:nowrap;font-weight:600;flex-shrink:0;">种子</span>
         <input id="videoSeed" type="text" inputmode="numeric" value="42" oninput="this.value=this.value.replace(/[^0-9]/g,'')" style="flex:1;min-width:84px;width:0;padding:3px 6px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-family:'SF Mono',Menlo,monospace;font-size:12px;text-align:center;">
         <label style="font-size:12px;color:#f8fafc;display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-weight:600;white-space:nowrap;flex-shrink:0;">
@@ -5429,8 +5757,36 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div id="videoResultWrap" style="display:none;">
-        <video id="mmVideoPlayer" controls preload="metadata" style="width:100%;height:520px;border-radius:12px;background:#000000;object-fit:contain;display:block;"></video>
-        <img id="mmImagePreview" alt="Generated Image" style="display:none;width:100%;height:520px;border-radius:12px;background:#000000;object-fit:contain;">
+        <video id="mmVideoPlayer" controls loop preload="metadata" onloadedmetadata="try{if(this.paused&&isFinite(this.duration)&&this.currentTime>0.1){this.currentTime=0;}}catch(e){}" style="width:100%;height:520px;border-radius:12px;background:#000000;object-fit:contain;display:block;"></video>
+        <img id="mmImagePreview" alt="Generated Image" ondblclick="openCurrentMediaLightbox()" title="双击放大全屏查看原图（支持 1:1 像素缩放）" style="display:none;width:100%;height:520px;border-radius:12px;background:#000000;object-fit:contain;cursor:zoom-in;">
+      </div>
+
+      <!-- 全屏高清大图 / 视频灯箱查看器（双击历史项或预览图即开，支持鼠标滚轮无极缩放、拖拽平移、1:1 原尺寸与左右方向键翻页） -->
+      <div id="mediaLightboxModal" onclick="if(event.target===this)closeMediaLightbox()" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(2,6,23,0.93);backdrop-filter:blur(8px);flex-direction:column;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 18px;border-bottom:1px solid rgba(51,65,85,0.7);background:rgba(15,23,42,0.85);flex-shrink:0;">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;">
+            <span id="lbTierBadge" style="display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:5px;font-size:11px;font-weight:800;flex-shrink:0;"></span>
+            <span id="lbTitle" style="font-size:13.5px;font-weight:800;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></span>
+            <span id="lbMeta" style="font-family:'SF Mono',Menlo,monospace;font-size:11.5px;color:#94a3b8;white-space:nowrap;flex-shrink:0;"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <div id="lbZoomControls" style="display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 3px;border-radius:7px;border:1px solid rgba(56,189,248,0.45);background:rgba(14,165,233,0.14);">
+              <button type="button" onclick="stepMediaLightboxZoom(0.75)" title="缩小 (-)" style="width:24px;height:22px;border-radius:5px;border:none;background:transparent;color:#bae6fd;font-size:14px;font-weight:800;cursor:pointer;line-height:1;">−</button>
+              <button type="button" id="lbZoomPctBtn" onclick="resetMediaLightboxZoom()" title="点击重置适应屏幕 (快捷键 0)" style="min-width:48px;height:22px;padding:0 5px;border-radius:5px;border:none;background:rgba(2,6,23,0.45);color:#e0f2fe;font-family:'SF Mono',Menlo,monospace;font-size:11px;font-weight:800;cursor:pointer;">适应</button>
+              <button type="button" onclick="stepMediaLightboxZoom(1.33)" title="放大 (+)" style="width:24px;height:22px;border-radius:5px;border:none;background:transparent;color:#bae6fd;font-size:14px;font-weight:800;cursor:pointer;line-height:1;">+</button>
+            </div>
+            <button type="button" id="lbZoomBtn" onclick="toggleMediaLightboxZoom()" title="切换 1:1 原始像素 / 适应屏幕 (快捷键 1)" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid rgba(56,189,248,0.5);background:rgba(14,165,233,0.18);color:#bae6fd;font-size:11.5px;font-weight:700;cursor:pointer;">🔍 1:1 原尺寸</button>
+            <button type="button" onclick="openMediaLightboxInOS()" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;font-size:11.5px;font-weight:700;cursor:pointer;">📂 本机打开</button>
+            <a id="lbDownloadBtn" href="#" download="" style="height:28px;padding:0 10px;border-radius:7px;border:1px solid rgba(16,185,129,0.5);background:rgba(16,185,129,0.18);color:#6ee7b7;font-size:11.5px;font-weight:700;text-decoration:none;display:inline-flex;align-items:center;">⬇️ 下载</a>
+            <button type="button" onclick="closeMediaLightbox()" style="height:28px;padding:0 11px;border-radius:7px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:12px;font-weight:800;cursor:pointer;">✕</button>
+          </div>
+        </div>
+        <div id="lbStage" onclick="onLightboxStageClick(event)" style="position:relative;flex:1;min-height:0;overflow:hidden;user-select:none;touch-action:none;display:flex;align-items:center;justify-content:center;padding:16px;">
+          <button type="button" onclick="event.stopPropagation();stepMediaLightbox(-1)" title="上一张 (←)" style="position:fixed;left:16px;top:50%;transform:translateY(-50%);z-index:10;width:40px;height:40px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);background:rgba(15,23,42,0.78);color:#f8fafc;font-size:20px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;">‹</button>
+          <img id="lbImage" alt="" draggable="false" onclick="onLightboxImageClick(event)" title="滚轮缩放 · 放大后可按住拖拽 · 单击切换 1:1 / 适应" style="display:none;max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;box-shadow:0 20px 60px rgba(0,0,0,0.75);cursor:zoom-in;transform-origin:center center;will-change:transform;user-select:none;">
+          <video id="lbVideo" controls style="display:none;max-width:92vw;max-height:84vh;border-radius:8px;background:#000;box-shadow:0 20px 60px rgba(0,0,0,0.75);"></video>
+          <button type="button" onclick="event.stopPropagation();stepMediaLightbox(1)" title="下一张 (→)" style="position:fixed;right:16px;top:50%;transform:translateY(-50%);z-index:10;width:40px;height:40px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);background:rgba(15,23,42,0.78);color:#f8fafc;font-size:20px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;">›</button>
+        </div>
       </div>
 
       <!-- 底部文件信息栏：单行两端对齐，紧贴卡片底边 -->
@@ -5445,7 +5801,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button type="button" onclick="sendCurrentPreviewToDramaRole()" style="height:28px;padding:0 9px;font-size:11.5px;font-weight:700;border-radius:7px;border:1px solid rgba(192,132,252,0.55);background:rgba(168,85,247,0.18);color:#e9d5ff;cursor:pointer;" title="将当前预览图直接锁定为短剧角色A/B/C/D/E的 16:9 基准定妆照">📌 锁入短剧角色</button>
             <button type="button" onclick="sendCurrentImageToRef2va()" style="height:28px;padding:0 9px;font-size:11.5px;font-weight:800;border-radius:7px;border:1px solid rgba(168,85,247,0.72);background:linear-gradient(135deg,rgba(147,51,234,0.3),rgba(99,102,241,0.25));color:#f3e8ff;cursor:pointer;" title="将当前 4K 成图直接设为卡片 06【白模/动作迁移】的 <Picture 1> 主角照">🕺 送入06当主角</button>
             <button type="button" onclick="sendCurrentImageToAvatar()" style="height:28px;padding:0 9px;font-size:11.5px;font-weight:700;border-radius:7px;border:1px solid rgba(16,185,129,0.55);background:rgba(16,185,129,0.18);color:#6ee7b7;cursor:pointer;" title="将当前图片直接设为 LongCat-Avatar-1.6 数字人参考图，驱动她开口说话">🎭 送入数字人说话</button>
-            <button type="button" onclick="sendCurrentImageToH3Edit()" style="height:28px;padding:0 9px;font-size:11.5px;font-weight:700;border-radius:7px;border:1px solid rgba(236,72,153,0.55);background:rgba(236,72,153,0.18);color:#fbcfe8;cursor:pointer;" title="将当前图片设为 &lt;Picture 1&gt;，免涂 Mask 像素级锁脸换装">👗 设为&lt;Picture 1&gt;换装</button>
+            <button type="button" onclick="sendCurrentImageToH3Edit()" style="height:28px;padding:0 9px;font-size:11.5px;font-weight:700;border-radius:7px;border:1px solid rgba(236,72,153,0.55);background:rgba(236,72,153,0.18);color:#fbcfe8;cursor:pointer;" title="将当前图片载入【01 · 图像与换装】的 ① 人脸照片槽，立即锁脸换装">👗 设为①人脸换装</button>
           </div>
           <div id="videoUpscaleActionWrap" style="display:inline-flex;align-items:center;height:28px;gap:3px;background:rgba(139,92,246,0.14);border:1px solid rgba(139,92,246,0.45);border-radius:7px;padding:0 4px;">
             <select id="upscalePresetSelect" class="cu-select" style="border:none;background:transparent;color:#ddd6fe;font-size:11.5px;font-weight:700;padding:0 2px;cursor:pointer;" onchange="onUpscalePresetChange(this.value)">
@@ -5461,6 +5817,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input type="file" id="inpExternalVideo" accept="video/*,.mp4,.mov,.webm,.mkv" style="display:none;" onchange="handleExternalVideoImport(this)">
           <button type="button" id="btnContinueLastFrame" class="btn-outline" title="截取当前视频最后一帧作为「首帧参考图」，无缝续写下一段视频" style="height:28px;padding:0 8px;font-size:11.5px;font-weight:700;border-radius:7px;background:rgba(59,130,246,0.16);border:1px solid rgba(59,130,246,0.5);color:#93c5fd;" onclick="continueFromCurrentVideoLastFrame()">🔗 尾帧续写</button>
           <button type="button" id="btnReplayVideo" class="btn-outline" style="height:28px;padding:0 8px;font-size:11.5px;font-weight:700;border-radius:7px;background:#1e293b;border:1px solid #475569;color:#e2e8f0;" onclick="replayCurrentVideo()">🔄 重播</button>
+          <button type="button" id="btnToggleVideoLoop" class="btn-outline" title="开启后预览视频播完自动循环，不再停死在最后一帧" style="height:28px;padding:0 8px;font-size:11.5px;font-weight:700;border-radius:7px;background:rgba(59,130,246,0.18);border:1px solid rgba(59,130,246,0.55);color:#93c5fd;" onclick="togglePreviewVideoLoop()">🔁 循环:开</button>
           <button type="button" class="btn-outline" style="height:28px;padding:0 8px;font-size:11.5px;font-weight:700;border-radius:7px;background:#1e293b;border:1px solid #475569;color:#e2e8f0;" onclick="revealInFinder(false)">📂 打开</button>
           <a id="mmVideoDownload" href="#" download="minimax_h3_output.mp4" class="btn-outline" style="display:none;height:28px;padding:0 8px;font-size:11.5px;font-weight:700;border-radius:7px;text-decoration:none;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.55);color:#6ee7b7;">⬇️ 下载</a>
         </div>
@@ -5515,7 +5872,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="card">
+<div class="card" id="deployLogCard" style="margin-bottom:56px;">
   <h2>
     <span>📜 实时任务进度与部署日志</span>
     <div style="display:inline-flex;align-items:center;gap:8px;">
@@ -6614,8 +6971,8 @@ function syncDriveFolderHighlight(folderName, rerenderList = true) {
     'Huihui-Qwen3.8-27B-abliterated-GGUF': 'Qwen3.8-27B',
     'GLM-5.3-Flash-4.05bpw': 'GLM-5.3 (4.05bpw)',
     'MiniMax-H3': 'MiniMax-H3',
+    'MiniMax-H3-Ref2VA': 'H3-Ref2VA 白模',
     'MiniMax-H3-Image': 'H3-Image 4K',
-    'Qwen-Image-2.1-Uncensored': 'Qwen-Image-2.1 BF16',
     'LongCat-Video-Avatar-1.6': 'LongCat-Avatar',
     'LongCat-Video-Avatar-1.6-INT8': 'LongCat(INT8)',
     'Qwen3.8-27B-T4-Q3': 'Qwen3.8(T4)',
@@ -6627,7 +6984,7 @@ function syncDriveFolderHighlight(folderName, rerenderList = true) {
     'IndexTTS-2': 'IndexTTS-2',
   };
   const shortLabel = shortMap[folderName] || folderName || '当前模型';
-  const inDrive = savedDriveFolders.has(folderName);
+  const inDrive = savedDriveFolders.has(folderName) || (folderName === 'MiniMax-H3-Ref2VA' && savedDriveFolders.has('MiniMax-H3'));
   const btnDl = document.getElementById('btnDownloadOnly');
   const btnDep = document.getElementById('btnDeployForm');
   if (btnDl && !btnDl.disabled) {
@@ -6674,10 +7031,6 @@ function selectPresetModel(cardId, repo, folder, pattern, keepCurrentTab = false
     if (folder.startsWith('LongCat-Video-Avatar')) {
       switchMiniMaxMode('avatar');
     } else if (folder === 'MiniMax-H3-Image') {
-      switchImageEngine('h3', true);
-      switchMiniMaxMode('image');
-    } else if (folder === 'Qwen-Image-2.1-Uncensored') {
-      switchImageEngine('qwen21', true);
       switchMiniMaxMode('image');
     } else if (folder === 'MiniMax-H3-Ref2VA') {
       switchMiniMaxMode('ref2va');
@@ -6700,7 +7053,6 @@ function selectDriveFolder(folderName, firstFile, keepCurrentTab = false) {
     'MiniMax-H3-Ref2VA': 'MiniMaxAI/MiniMax-H3',
     'MiniMaxAI': 'MiniMaxAI/MiniMax-H3',
     'MiniMax-H3-Image': 'Comfy-Org/MiniMax-H3-Image',
-    'Qwen-Image-2.1-Uncensored': 'chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized',
     'LongCat-Video-Avatar-1.6': 'meituan-longcat/LongCat-Video-Avatar-1.6',
     'LongCat-Video-Avatar-1.6-INT8': 'meituan-longcat/LongCat-Video-Avatar-1.6',
     'Qwen3.8-27B-T4-Q3': 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
@@ -6718,7 +7070,6 @@ function selectDriveFolder(folderName, firstFile, keepCurrentTab = false) {
     'MiniMax-H3-Ref2VA': 'preset_minimax_ref2va',
     'MiniMaxAI': 'preset_minimax_h3',
     'MiniMax-H3-Image': 'preset_minimax_image',
-    'Qwen-Image-2.1-Uncensored': 'preset_qwen_image_21',
     'LongCat-Video-Avatar-1.6': 'preset_longcat_avatar',
     'LongCat-Video-Avatar-1.6-INT8': 'preset_t4_longcat_int8',
     'Qwen3.8-27B-T4-Q3': 'preset_t4_qwen38_q3',
@@ -6735,7 +7086,6 @@ function selectDriveFolder(folderName, firstFile, keepCurrentTab = false) {
     'MiniMax-H3': 'FL2VA/*.safetensors',
     'MiniMax-H3-Ref2VA': 'Ref2VA/*.safetensors',
     'MiniMax-H3-Image': '*.safetensors',
-    'Qwen-Image-2.1-Uncensored': '*.safetensors',
     'LongCat-Video-Avatar-1.6': 'base_model/*.safetensors',
     'LongCat-Video-Avatar-1.6-INT8': 'base_model_int8/*.safetensors',
     'Qwen3.8-27B-T4-Q3': 'Huihui-Qwen3.8-27B-abliterated-UD-Q3_K_XL.gguf',
@@ -6772,10 +7122,6 @@ function selectDriveFolder(folderName, firstFile, keepCurrentTab = false) {
     if (folderName.startsWith('LongCat-Video-Avatar')) {
       switchMiniMaxMode('avatar');
     } else if (folderName === 'MiniMax-H3-Image') {
-      switchImageEngine('h3', true);
-      switchMiniMaxMode('image');
-    } else if (folderName === 'Qwen-Image-2.1-Uncensored') {
-      switchImageEngine('qwen21', true);
       switchMiniMaxMode('image');
     } else if (folderName === 'MiniMax-H3-Ref2VA') {
       switchMiniMaxMode('ref2va');
@@ -6785,6 +7131,51 @@ function selectDriveFolder(folderName, firstFile, keepCurrentTab = false) {
   }
   syncDriveFolderHighlight(folderName);
 }
+
+function openAiBrainModal() {
+  closeModelManagerModal();
+  const m = document.getElementById('aiBrainModal');
+  if (m) m.style.display = 'flex';
+  const ta = document.getElementById('chatPrompt');
+  if (ta) setTimeout(() => { try { ta.focus(); } catch (e) {} }, 40);
+}
+
+function closeAiBrainModal() {
+  const m = document.getElementById('aiBrainModal');
+  if (m) m.style.display = 'none';
+}
+
+function openModelManagerModal() {
+  closeAiBrainModal();
+  updateMachineLockUI();
+  const m = document.getElementById('modelManagerModal');
+  if (m) m.style.display = 'flex';
+}
+
+function closeModelManagerModal() {
+  const m = document.getElementById('modelManagerModal');
+  if (m) m.style.display = 'none';
+}
+
+document.addEventListener('keydown', function(e) {
+  if (e.key !== 'Escape') return;
+  // 若有更高层嵌套弹窗打开（如自由对话、添加HF模型、开机选择、API弹窗等），交给对应弹窗优先关闭
+  const topModals = ['llmBusyShieldModal', 'gpuChoiceModal', 'customHFModal', 'apiConfigModal', 'tgBotModal', 'freeChatModal', 'mediaLightboxModal'];
+  for (const id of topModals) {
+    const el = document.getElementById(id);
+    if (el && el.style.display && el.style.display !== 'none') return;
+  }
+  const tms = document.getElementById('tabModelSwitchModal');
+  if (tms && tms.style.display === 'flex') { closeTabModelSwitchModal(); return; }
+  const abm = document.getElementById('autoBatchModal');
+  if (abm && abm.style.display === 'flex') { closeAutoBatchModal(); return; }
+  const r2abm = document.getElementById('ref2vaAutoBatchModal');
+  if (r2abm && r2abm.style.display === 'flex') { closeRef2vaAutoBatchModal(); return; }
+  const bm = document.getElementById('aiBrainModal');
+  if (bm && bm.style.display === 'flex') { closeAiBrainModal(); return; }
+  const mm = document.getElementById('modelManagerModal');
+  if (mm && mm.style.display === 'flex') { closeModelManagerModal(); return; }
+});
 
 function openApiConfigModal() {
   updateClientSnippets();
@@ -7084,6 +7475,9 @@ function notifyMachineLocked() {
   const card = document.getElementById('modelManagerCard');
   if (card) {
     card.addEventListener('click', function(ev) {
+      if (ev.target && ev.target.closest && ev.target.closest('[data-allow-when-locked="1"]')) {
+        return;
+      }
       if (!isMachineUnlocked()) {
         ev.stopPropagation();
         ev.preventDefault();
@@ -7092,6 +7486,23 @@ function notifyMachineLocked() {
     }, true);
   }
 })();
+
+function _syncLocalMediaSig(sig) {
+  if (!sig) return;
+  if (typeof window._lastLocalMediaSig === 'undefined') {
+    window._lastLocalMediaSig = sig;
+    return;
+  }
+  if (window._lastLocalMediaSig !== sig) {
+    const prevParts = String(window._lastLocalMediaSig).split('|');
+    const newParts = String(sig).split('|');
+    const dirChanged = prevParts[0] !== newParts[0];
+    const newTop = newParts[2] || '';
+    const prevTop = prevParts[2] || '';
+    window._lastLocalMediaSig = sig;
+    loadLocalVideoHistory(Boolean(dirChanged || (newTop && newTop !== prevTop)));
+  }
+}
 
 async function refreshStatus(force = false) {
   const btn = document.getElementById('btnRefresh');
@@ -7102,6 +7513,7 @@ async function refreshStatus(force = false) {
   try {
     const r = await fetch('/api/status' + (force ? '?force=1' : ''));
     const d = await r.json();
+    _syncLocalMediaSig(d.local_media_sig);
 
     document.getElementById('apiKey').innerText = d.endpoint_cfg.api_key || 'sk-colab-ed28e54eb298d0c1';
     document.getElementById('modelId').innerText = d.endpoint_cfg.model_id || 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF';
@@ -7116,10 +7528,6 @@ async function refreshStatus(force = false) {
         if (mf.startsWith('LongCat-Video-Avatar')) {
           switchMiniMaxMode('avatar');
         } else if (mf === 'MiniMax-H3-Image') {
-          switchImageEngine('h3', true);
-          switchMiniMaxMode('image');
-        } else if (mf === 'Qwen-Image-2.1-Uncensored') {
-          switchImageEngine('qwen21', true);
           switchMiniMaxMode('image');
         } else if (mf === 'MiniMax-H3-Ref2VA') {
           switchMiniMaxMode('ref2va');
@@ -7218,8 +7626,6 @@ async function refreshStatus(force = false) {
       'MiniMaxAI/MiniMax-H3-Ref2VA': 'MiniMax-H3-Ref2VA(白模)',
       'MiniMax-H3-Image': 'MiniMax-H3-Image(4K)',
       'Comfy-Org/MiniMax-H3-Image': 'MiniMax-H3-Image(4K)',
-      'Qwen-Image-2.1-Uncensored': 'Qwen-Image-2.1(BF16)',
-      'chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized': 'Qwen-Image-2.1(BF16)',
       'LongCat-Video-Avatar-1.6': 'LongCat-Avatar-1.6',
       'LongCat-Video-Avatar-1.6-INT8': 'LongCat-Avatar(INT8)',
       'meituan-longcat/LongCat-Video-Avatar-1.6': 'LongCat-Avatar-1.6',
@@ -7239,6 +7645,8 @@ async function refreshStatus(force = false) {
     if (d.sessions && d.sessions.length > 0) {
       isInstanceOnline = true;
       isPowerBtnUnlocked = true;
+      window._activeColabModelFolder = folderShort || rawFolder || '';
+      window._activeColabModelDisplay = activeModelDisplay;
       if (liveUptimeSec === null) liveUptimeSec = 1;
       badge.className = 'badge online';
       badge.innerText = `🟢 运行中: ${activeModelDisplay}`;
@@ -7250,6 +7658,8 @@ async function refreshStatus(force = false) {
       }
     } else {
       isInstanceOnline = false;
+      window._activeColabModelFolder = '';
+      window._activeColabModelDisplay = '';
       if (!isDeployTaskRunning) {
         isPowerBtnUnlocked = false;
       }
@@ -7339,12 +7749,15 @@ async function refreshStatus(force = false) {
 
       const lBadge = document.getElementById('llamaBadge');
       const lBadgeModal = document.getElementById('llamaBadgeModal');
+      const hBrainDot = document.getElementById('headerBrainDot');
       if (m.llama_running) {
         if (lBadge) { lBadge.className = 'badge online'; lBadge.innerText = '🟢 推理引擎运行中'; }
         if (lBadgeModal) { lBadgeModal.className = 'badge online'; lBadgeModal.innerText = '🟢 推理引擎运行中'; }
+        if (hBrainDot) { hBrainDot.style.background = '#10b981'; hBrainDot.style.boxShadow = '0 0 6px rgba(16,185,129,0.85)'; }
       } else {
         if (lBadge) { lBadge.className = 'badge offline'; lBadge.innerText = '⚪ 推理引擎未运行'; }
         if (lBadgeModal) { lBadgeModal.className = 'badge offline'; lBadgeModal.innerText = '⚪ 推理引擎未运行'; }
+        if (hBrainDot) { hBrainDot.style.background = '#64748b'; hBrainDot.style.boxShadow = 'none'; }
       }
 
       if (m.drive_folders && m.drive_folders.length > 0) {
@@ -7374,8 +7787,10 @@ async function refreshStatus(force = false) {
       document.getElementById('diskBar').style.width = '0%';
       const lBadge = document.getElementById('llamaBadge');
       const lBadgeModal = document.getElementById('llamaBadgeModal');
+      const hBrainDot = document.getElementById('headerBrainDot');
       if (lBadge) { lBadge.className = 'badge offline'; lBadge.innerText = '⚪ 推理引擎已关机'; }
       if (lBadgeModal) { lBadgeModal.className = 'badge offline'; lBadgeModal.innerText = '⚪ 推理引擎已关机'; }
+      if (hBrainDot) { hBrainDot.style.background = '#64748b'; hBrainDot.style.boxShadow = 'none'; }
     }
 
     const gd = d.gdrive_info;
@@ -7432,6 +7847,7 @@ async function pollLogs() {
   try {
     const r = await fetch('/api/logs');
     const d = await r.json();
+    _syncLocalMediaSig(d.local_media_sig);
     const box = document.getElementById('logBox');
     if (d.logs && d.logs.length > 0) {
       const fullTxt = d.logs.join('\n');
@@ -7446,8 +7862,23 @@ async function pollLogs() {
       // 解析最新一条任务状态：部署运行期间始终独立提取最新下载/预热/装载进度，防止被自动切换日志截断或互相覆盖闪烁
       let latestDeployMatch = null;
       let latestDeployPostStage = null;
+      let latestRetryState = null;
       for (let i = d.logs.length - 1; i >= 0; i--) {
         const line = d.logs[i];
+        if (line.includes('开始执行 [一键部署与加载模型]')) {
+          break;
+        }
+        if (!latestRetryState) {
+          const mrWait = line.match(/\[持续抢卡\s*·\s*第\s*(\d+)\s*次未分配到\s*([A-Z0-9]+)\].*?(\d+)\s*秒后自动退避重试/);
+          if (mrWait) {
+            latestRetryState = { kind: 'wait', attempt: mrWait[1], gpu: mrWait[2], waitSec: mrWait[3] };
+          } else {
+            const mrTry = line.match(/\[持续抢卡\s*·\s*第\s*(\d+)\s*次尝试\].*?Colab\s+([A-Z0-9]+)\s+实例/);
+            if (mrTry) {
+              latestRetryState = { kind: 'try', attempt: mrTry[1], gpu: mrTry[2], waitSec: '' };
+            }
+          }
+        }
         if (!latestDeployPostStage && /正在(拉取最新 ComfyUI|检查 ComfyUI 运行依赖|启动 Cloudflare Tunnel|安装 cloudflared)/.test(line)) {
           latestDeployPostStage = line.replace(/^\[\d{2}:\d{2}:\d{2}\]\s*/, '').trim();
         }
@@ -7744,18 +8175,24 @@ async function pollLogs() {
       }
 
       if (d.exit_code === 0 && !d.running) {
+        if (window._retryCdTimer) { clearInterval(window._retryCdTimer); window._retryCdTimer = null; }
+        window._retryCdSig = '';
         pLabel.innerText = '✅ 模型已装载至显存并全部就绪 (100%)';
         pSpeed.innerText = '已就绪';
         pBar.style.background = '';
         pBar.className = 'progress-fill green';
         pBar.style.width = '100%';
       } else if (!d.running && d.exit_code !== null && d.exit_code !== 0) {
+        if (window._retryCdTimer) { clearInterval(window._retryCdTimer); window._retryCdTimer = null; }
+        window._retryCdSig = '';
         pLabel.innerText = `❌ 部署连接中断 (退出码 ${d.exit_code}) · 点击「🚀 从云盘加载并启动」或「▶️ 一键开机」即可自动重连继续`;
         pSpeed.innerText = '连接中断';
         pBar.className = 'progress-fill';
         pBar.style.background = '#ef4444';
         pBar.style.width = '100%';
       } else if (latestDeployMatch) {
+        if (window._retryCdTimer) { clearInterval(window._retryCdTimer); window._retryCdTimer = null; }
+        window._retryCdSig = '';
         const stage = latestDeployMatch[1];
         const rawFname = latestDeployMatch[2];
         const fname = rawFname
@@ -7789,10 +8226,53 @@ async function pollLogs() {
             document.getElementById('gpuBar').style.width = `${vPct}%`;
           }
         }
+      } else if (d.running && latestRetryState) {
+        pBar.className = 'progress-fill';
+        if (latestRetryState.kind === 'try') {
+          if (window._retryCdTimer) { clearInterval(window._retryCdTimer); window._retryCdTimer = null; }
+          window._retryCdSig = '';
+          pLabel.innerText = `🔄 [持续抢卡] 正在向 Google Colab 申请 ${latestRetryState.gpu} 实例（第 ${latestRetryState.attempt} 次尝试）...`;
+          pSpeed.innerText = '正在请求分配...';
+          pBar.style.background = 'linear-gradient(90deg, #f59e0b, #fbbf24)';
+          pBar.style.width = '18%';
+        } else {
+          const attNum = parseInt(latestRetryState.attempt, 10) || 1;
+          const waitSec = Math.max(1, parseInt(latestRetryState.waitSec, 10) || 90);
+          const sig = `${latestRetryState.gpu}:${attNum}:${waitSec}`;
+          const logAge = Math.max(0, Number(d.log_age_sec || 0));
+          const expectedEnd = Date.now() + Math.max(0, (waitSec - logAge) * 1000);
+          if (window._retryCdSig !== sig || !window._retryCdEndAt || Math.abs(window._retryCdEndAt - expectedEnd) > 3500) {
+            window._retryCdSig = sig;
+            window._retryCdEndAt = expectedEnd;
+            window._retryCdMeta = { gpu: latestRetryState.gpu, attNum, waitSec };
+          }
+          pLabel.innerText = `⏳ [持续抢卡 · 尚未抢到 ${latestRetryState.gpu}] 算力池暂满 (503)，已重试第 ${attNum} 次`;
+          pBar.style.background = 'linear-gradient(90deg, #f59e0b, #d97706)';
+          const renderRetryTick = () => {
+            const meta = window._retryCdMeta;
+            const elSpd = document.getElementById('taskProgressSpeed');
+            const elBar = document.getElementById('taskProgressBar');
+            if (!meta || !elSpd || !elBar) return;
+            const rem = Math.max(0, Math.ceil((window._retryCdEndAt - Date.now()) / 1000));
+            const pct = Math.max(4, Math.min(100, Math.round(((meta.waitSec - rem) / Math.max(1, meta.waitSec)) * 100)));
+            elSpd.innerText = rem > 0
+              ? `⏱ 倒计时 ${rem} 秒后发起第 ${meta.attNum + 1} 次抢卡`
+              : `即将发起第 ${meta.attNum + 1} 次抢卡...`;
+            elBar.style.width = `${pct}%`;
+          };
+          renderRetryTick();
+          if (!window._retryCdTimer) {
+            window._retryCdTimer = setInterval(renderRetryTick, 1000);
+          }
+        }
       } else if (d.running) {
-        pLabel.innerText = '⏳ 正在初始化环境 / 解析仓库分片...';
+        if (window._retryCdTimer) { clearInterval(window._retryCdTimer); window._retryCdTimer = null; }
+        window._retryCdSig = '';
+        pLabel.innerText = '⏳ 正在申请 GPU 实例 / 初始化环境...';
         pSpeed.innerText = '请稍候';
+        pBar.className = 'progress-fill';
         pBar.style.background = '';
+        pBar.style.width = '5%';
       }
     }
     const st = document.getElementById('deployStateText');
@@ -7848,7 +8328,6 @@ function onBootModelSelectChange(folderVal) {
     'MiniMax-H3': ['preset_minimax_h3', 'MiniMaxAI/MiniMax-H3', 'MiniMax-H3', 'FL2VA/*.safetensors'],
     'MiniMax-H3-Ref2VA': ['preset_minimax_ref2va', 'MiniMaxAI/MiniMax-H3', 'MiniMax-H3-Ref2VA', 'Ref2VA/*.safetensors'],
     'MiniMax-H3-Image': ['preset_minimax_image', 'Comfy-Org/MiniMax-H3-Image', 'MiniMax-H3-Image', '*.safetensors'],
-    'Qwen-Image-2.1-Uncensored': ['preset_qwen_image_21', 'chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized', 'Qwen-Image-2.1-Uncensored', '*.safetensors'],
     'LongCat-Video-Avatar-1.6': ['preset_longcat_avatar', 'meituan-longcat/LongCat-Video-Avatar-1.6', 'LongCat-Video-Avatar-1.6', 'base_model/*.safetensors'],
     'Huihui-Qwen3.8-27B-abliterated-GGUF': ['preset_qwen_bf16', 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF', 'Huihui-Qwen3.8-27B-abliterated-GGUF', 'Huihui-Qwen3.8-27B-abliterated-bf16.gguf'],
     'GLM-5.3-Flash-4.05bpw': ['preset_glm53_405', 'MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3', 'GLM-5.3-Flash-4.05bpw', '*.safetensors'],
@@ -7870,7 +8349,7 @@ function openBootModal() {
   if (rEl) rEl.style.display = 'none';
   if (mSel) {
     const tabModelMap = {
-      image: (currentImageEngine === 'qwen21' ? 'Qwen-Image-2.1-Uncensored' : 'MiniMax-H3-Image'),
+      image: 'MiniMax-H3-Image',
       fusion: 'MiniMax-H3-Image',
       t2va: 'MiniMax-H3',
       fl2va: 'MiniMax-H3',
@@ -7879,7 +8358,7 @@ function openBootModal() {
       ref2va: 'MiniMax-H3-Ref2VA',
     };
     const curF = ((document.getElementById('inpFolder') || {}).value || '').trim();
-    const known = new Set(['MiniMax-H3', 'MiniMax-H3-Ref2VA', 'MiniMax-H3-Image', 'Qwen-Image-2.1-Uncensored', 'LongCat-Video-Avatar-1.6', 'Huihui-Qwen3.8-27B-abliterated-GGUF', 'GLM-5.3-Flash-4.05bpw']);
+    const known = new Set(['MiniMax-H3', 'MiniMax-H3-Ref2VA', 'MiniMax-H3-Image', 'LongCat-Video-Avatar-1.6', 'Huihui-Qwen3.8-27B-abliterated-GGUF', 'GLM-5.3-Flash-4.05bpw']);
     const autoTarget = (curF === 'GLM-5.3-Flash-4.05bpw' || curF === 'Huihui-Qwen3.8-27B-abliterated-GGUF')
       ? curF
       : (tabModelMap[currentMiniMaxMode] || (known.has(curF) ? curF : 'CURRENT'));
@@ -7904,11 +8383,21 @@ function openGpuChoiceModal(reasonText, requestedGpu = 'G4') {
   }
   if (mSel) {
     const curF = ((document.getElementById('inpFolder') || {}).value || '').trim();
-    const known = new Set(['MiniMax-H3', 'MiniMax-H3-Ref2VA', 'MiniMax-H3-Image', 'Qwen-Image-2.1-Uncensored', 'LongCat-Video-Avatar-1.6', 'Huihui-Qwen3.8-27B-abliterated-GGUF', 'GLM-5.3-Flash-4.05bpw']);
+    const known = new Set(['MiniMax-H3', 'MiniMax-H3-Ref2VA', 'MiniMax-H3-Image', 'LongCat-Video-Avatar-1.6', 'Huihui-Qwen3.8-27B-abliterated-GGUF', 'GLM-5.3-Flash-4.05bpw']);
     mSel.value = known.has(curF) ? curF : 'CURRENT';
   }
   selectBootGpuCard(requestedGpu || _selectedBootGpu || 'G4');
   if (m) m.style.display = 'flex';
+}
+
+function scrollToDeployProgress() {
+  const card = document.getElementById('deployLogCard') || document.getElementById('taskProgressArea');
+  window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+  if (card) {
+    const prevBorder = card.style.borderColor;
+    card.style.borderColor = '#10b981';
+    setTimeout(() => { card.style.borderColor = prevBorder || ''; }, 1400);
+  }
 }
 
 async function submitBootModal() {
@@ -8116,8 +8605,17 @@ async function startDeploy(downloadOnly = false, fromQuickStart = false, overrid
     return;
   }
   window._lastGpuFailShownTs = Date.now();
-  alert(d.message);
-  pollLogs();
+  if (d.ok) {
+    if (typeof closeModelManagerModal === 'function') closeModelManagerModal();
+    if (typeof showGlobalCopyToast === 'function') {
+      showGlobalCopyToast(`🚀 ${d.message || '已启动后台部署任务'}`);
+    }
+    pollLogs();
+    setTimeout(scrollToDeployProgress, 80);
+  } else {
+    alert(d.message);
+    pollLogs();
+  }
 }
 
 async function stopColab(forceInterruptLlm = false) {
@@ -8948,34 +9446,65 @@ function escapeHtml(s) {
 
 function applyStructured4ToBoxes(s) {
   if (!s) return;
-  if (s.visual) document.getElementById('videoPrompt').value = s.visual;
+  if (s.visual) {
+    document.getElementById('videoPrompt').value = s.visual;
+    if (currentMiniMaxMode === 'image') {
+      const fp = document.getElementById('fusionPropsActionInput');
+      if (fp) fp.value = s.visual;
+    }
+  }
   if (typeof s.soundscape === 'string') document.getElementById('videoSoundPrompt').value = s.soundscape;
   if (typeof s.music === 'string') document.getElementById('videoMusicPrompt').value = s.music;
   if (typeof s.negative === 'string') document.getElementById('videoNegPrompt').value = s.negative;
+  if (typeof updateNegPromptHint === 'function') updateNegPromptHint();
+  window._userManualResOverride = false;
+  window._lastAutoDetectedResKey = '';
+  if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();
+  if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
   const st = document.getElementById('videoGenStatus');
   if (st) {
-    st.innerText = '✅ 已将 Qwen3.8 生成的四项提示词全部填入左侧四个框！切换到 MiniMax-H3 后点击「🎬 开始生成音视频」即可。';
+    st.innerText = currentMiniMaxMode === 'image'
+      ? '✅ 已从上方 AI 助手填入画面提示词' + (s.negative ? '与反向词' : '') + '，直接点击右侧生成按钮即可！'
+      : '✅ 已从上方 AI 助手填入四项提示词，直接点击右侧开始生成即可！';
     st.style.color = '#10b981';
   }
-  if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();
 }
 
 function copyChatToVideoPrompt() {
   if (lastStructured4Prompts) {
     applyStructured4ToBoxes(lastStructured4Prompts);
+    if (typeof closeAiBrainModal === 'function') closeAiBrainModal();
     document.getElementById('minimaxVideoBox').scrollIntoView({behavior: 'smooth', block: 'center'});
     return;
   }
-  const txt = lastCleanChatReply || document.getElementById('chatOutput').innerText.split('⚡ 实测生成速度')[0].trim();
-  if (!txt || txt.startsWith('输入视频想法') || txt.startsWith('❌') || txt.startsWith('⏳')) {
-    alert('请先在上方点击「✨ 生成四项提示词并填入下方」让 Qwen3.8 生成提示词！');
+  const chatOutEl = document.getElementById('chatOutput');
+  const txt = (lastCleanChatReply || (chatOutEl ? chatOutEl.innerText : '')).split('⚡ 实测生成速度')[0].trim();
+  if (!txt || txt.startsWith('输入视频想法') || txt.startsWith('输入想法') || txt.startsWith('❌') || txt.startsWith('⏳')) {
+    if (typeof openAiBrainModal === 'function') openAiBrainModal();
+    if (typeof showGlobalCopyToast === 'function') {
+      showGlobalCopyToast('🧠 请先在 AI 大脑输入框发送想法或附图反推！');
+    } else {
+      alert('AI 大脑还没有生成内容哦，请先输入想法或附图反推！');
+    }
     return;
   }
   document.getElementById('videoPrompt').value = txt;
+  if (currentMiniMaxMode === 'image') {
+    const fp = document.getElementById('fusionPropsActionInput');
+    if (fp) fp.value = txt;
+  }
+  window._userManualResOverride = false;
+  window._lastAutoDetectedResKey = '';
   if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();
+  if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+  if (typeof closeAiBrainModal === 'function') closeAiBrainModal();
   const st = document.getElementById('videoGenStatus');
-  st.innerText = '✅ 已从上方 Qwen3.8 回复填入画面提示词！切换到 MiniMax-H3 后点击「🎬 开始生成音视频」即可。';
-  st.style.color = '#10b981';
+  if (st) {
+    st.innerText = currentMiniMaxMode === 'image'
+      ? '✅ 已从 AI 大脑填入画面提示词，直接点击右侧生成按钮即可！'
+      : '✅ 已从 AI 大脑填入画面提示词！';
+    st.style.color = '#10b981';
+  }
   document.getElementById('minimaxVideoBox').scrollIntoView({behavior: 'smooth', block: 'center'});
 }
 
@@ -8984,6 +9513,10 @@ function clearSingleVideoPrompt(boxId) {
   if (el) {
     el.value = '';
     el.focus();
+  }
+  if (boxId === 'videoPrompt') {
+    window._userManualResOverride = false;
+    window._lastAutoDetectedResKey = '';
   }
   if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();
   if (typeof saveLocalStudioDraftImmediate === 'function') saveLocalStudioDraftImmediate();
@@ -9005,13 +9538,38 @@ function clearAllVideoPrompts() {
   if (firstEl) firstEl.focus();
 }
 
-function toggleNegPromptBox() {
+function updateNegPromptHint() {
+  const wrap = document.getElementById('negPromptWrap');
+  const hint = document.getElementById('negPromptStatusHint');
+  const ta = document.getElementById('videoNegPrompt');
+  if (!hint) return;
+  const hidden = wrap && wrap.style.display === 'none';
+  if (!hidden) {
+    hint.innerText = '';
+    return;
+  }
+  const val = ((ta && ta.value) || '').trim();
+  hint.innerText = val
+    ? `（已填 ${val.length} 字 · 点此展开编辑）`
+    : '（留空即用默认防崩词 · 点此展开）';
+}
+
+function toggleNegPromptBox(forceOpen) {
   const wrap = document.getElementById('negPromptWrap');
   const icon = document.getElementById('negArrowIcon');
   if (!wrap) return;
-  const hidden = wrap.style.display === 'none';
-  wrap.style.display = hidden ? 'block' : 'none';
-  if (icon) icon.innerText = hidden ? '▾' : '▸';
+  const nextOpen = (typeof forceOpen === 'boolean') ? forceOpen : (wrap.style.display === 'none');
+  wrap.style.display = nextOpen ? 'block' : 'none';
+  if (icon) icon.innerText = nextOpen ? '▾' : '▸';
+  updateNegPromptHint();
+}
+
+function syncBatchPillUnits(isImage) {
+  const unit = isImage ? '张' : '条';
+  document.querySelectorAll('#batchCountGroup .batch-pill').forEach(btn => {
+    const n = btn.getAttribute('data-batch') || '1';
+    btn.innerText = n + unit;
+  });
 }
 
 function onFramesSliderChange(val, isAuto = false, autoSec = 0) {
@@ -9057,6 +9615,7 @@ function selectBatchCount(count) {
     btn.style.color = active ? '#ffffff' : '#cbd5e1';
     btn.style.fontWeight = active ? '700' : '600';
   });
+  if (typeof updateFusionRunBtnLabel === 'function') updateFusionRunBtnLabel();
   if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
 }
 
@@ -9078,9 +9637,10 @@ const VIDEO_RES_OPTIONS_HTML = `
 `;
 
 const H3_IMAGE_RES_OPTIONS_HTML = `
-  <option value="3552x4736" selected>3552×4736 (3:4 竖版4K人像 · 1682万像素·推荐)</option>
-  <option value="auto">📐 自动匹配参考图比例 (传图换装自动跟随比例 · 纯文生默认4K竖版)</option>
+  <option value="auto" selected>📐 自动跟随 ④ 场景图 / 参考图比例 (4K原生 · 纯文生默认3:4)</option>
+  <option value="3552x4736">3552×4736 (3:4 竖版4K人像 · 1682万像素·推荐)</option>
   <option value="3360x5024">3360×5024 (2:3 写真4K竖幅 · 1688万像素)</option>
+  <option value="5024x3360">5024×3360 (3:2 写真4K横幅 · 1688万像素)</option>
   <option value="3072x5472">3072×5472 (9:16 全屏4K竖屏 · 1681万像素)</option>
   <option value="4096x4096">4096×4096 (1:1 方形4K海报 · 1677万像素)</option>
   <option value="5472x3072">5472×3072 (16:9 宽幅4K夜景 · 1681万像素)</option>
@@ -9090,568 +9650,108 @@ const H3_IMAGE_RES_OPTIONS_HTML = `
   <option value="1536x2048">1536×2048 (3:4 极速2K人像 · ~2.5s)</option>
 `;
 
-const QWEN_IMAGE_RES_OPTIONS_HTML = `
-  <option value="1152x1728" selected>1152×1728 (2:3 竖版写真 · 作者黄金推荐)</option>
-  <option value="auto">📐 自动跟随参考图比例 (Edit 改图 / 3D控姿零偏移)</option>
-  <option value="1024x1024">1024×1024 (1:1 方形高清)</option>
-  <option value="1728x1152">1728×1152 (3:2 电影横版)</option>
-  <option value="1024x1536">1024×1536 (2:3 经典竖版)</option>
-  <option value="1344x768">1344×768 (16:9 横屏剧照 · 适合送去H3首尾帧)</option>
-  <option value="768x1344">768×1344 (9:16 竖屏剧照 · 适合送去H3首尾帧)</option>
-  <option value="1536x1536">1536×1536 (1:1 超清大图)</option>
-`;
+const _TAB_MODEL_REQUIREMENTS = {
+  image: {
+    key: 'MiniMax-H3-Image',
+    cardId: 'preset_minimax_image',
+    repo: 'Comfy-Org/MiniMax-H3-Image',
+    folder: 'MiniMax-H3-Image',
+    pattern: '*.safetensors',
+    driveKeys: ['MiniMax-H3-Image'],
+    title: '📸 MiniMax-H3-Image (4K生图/换装)',
+  },
+  t2va: {
+    key: 'MiniMax-H3',
+    cardId: 'preset_minimax_h3',
+    repo: 'MiniMaxAI/MiniMax-H3',
+    folder: 'MiniMax-H3',
+    pattern: 'FL2VA/*.safetensors',
+    driveKeys: ['MiniMax-H3'],
+    title: '🎬 MiniMax-H3 FL2VA (文生/首尾帧视频)',
+  },
+  fl2va: {
+    key: 'MiniMax-H3',
+    cardId: 'preset_minimax_h3',
+    repo: 'MiniMaxAI/MiniMax-H3',
+    folder: 'MiniMax-H3',
+    pattern: 'FL2VA/*.safetensors',
+    driveKeys: ['MiniMax-H3'],
+    title: '🎬 MiniMax-H3 FL2VA (文生/首尾帧视频)',
+  },
+  avatar: {
+    key: 'LongCat-Video-Avatar-1.6',
+    cardId: 'preset_longcat_avatar',
+    repo: 'meituan-longcat/LongCat-Video-Avatar-1.6',
+    folder: 'LongCat-Video-Avatar-1.6',
+    pattern: 'base_model/*.safetensors',
+    driveKeys: ['LongCat-Video-Avatar-1.6'],
+    title: '🎭 LongCat-Video-Avatar-1.6 (数字人说话)',
+  },
+  ref2va: {
+    key: 'MiniMax-H3-Ref2VA',
+    cardId: 'preset_minimax_ref2va',
+    repo: 'MiniMaxAI/MiniMax-H3',
+    folder: 'MiniMax-H3-Ref2VA',
+    pattern: 'Ref2VA/*.safetensors',
+    driveKeys: ['MiniMax-H3-Ref2VA', 'MiniMax-H3'],
+    title: '🕺 MiniMax-H3-Ref2VA (白模/动作迁移)',
+  },
+};
 
-let currentImageEngine = 'h3';
-try {
-  const _savedEng = localStorage.getItem('easycolab_image_engine');
-  if (_savedEng === 'qwen21' || _savedEng === 'h3') currentImageEngine = _savedEng;
-} catch (e) {}
-let qwenSubMode = 't2i';
-let qwenCharB64 = '';
-let qwenCustomPoseB64 = '';
-let qwenSelectedPoseFile = '';
-let qwenSelectedPoseName = '';
-let qwenPoseCatalog = null;
-let qwenPoseActiveCat = 'ALL';
-
-function setQwenCharImage(b64) {
-  qwenCharB64 = b64 || '';
-  const img = document.getElementById('qwenCharImg');
-  const emp = document.getElementById('qwenCharEmpty');
-  if (img && emp) {
-    if (qwenCharB64) {
-      img.src = qwenCharB64;
-      img.style.display = 'block';
-      emp.style.display = 'none';
-    } else {
-      img.src = '';
-      img.style.display = 'none';
-      emp.style.display = 'block';
-    }
-  }
+function _normalizeEngineKey(rawFolder) {
+  const f = String(rawFolder || '').split('/').pop().trim();
+  if (!f) return '';
+  if (f === 'MiniMax-H3-Image') return 'MiniMax-H3-Image';
+  if (f === 'MiniMax-H3-Ref2VA') return 'MiniMax-H3-Ref2VA';
+  if (f === 'MiniMax-H3' || f === 'MiniMax-H3-T4-GGUF') return 'MiniMax-H3';
+  if (f.startsWith('LongCat-Video-Avatar')) return 'LongCat-Video-Avatar-1.6';
+  return f;
 }
 
-function clearQwenCharSlot() {
-  setQwenCharImage('');
-  const inp = document.getElementById('inpQwenCharFile');
-  if (inp) inp.value = '';
+let _pendingTabModelReq = null;
+
+function closeTabModelSwitchModal() {
+  _pendingTabModelReq = null;
+  const m = document.getElementById('tabModelSwitchModal');
+  if (m) m.style.display = 'none';
 }
 
-function onQwenCharFileChange(inp) {
-  const f = inp && inp.files && inp.files[0];
-  if (!f) return;
-  const rd = new FileReader();
-  rd.onload = () => setQwenCharImage(String(rd.result || ''));
-  rd.readAsDataURL(f);
+function maybePromptTabModelSwitch(mode) {
+  if (!isInstanceOnline || isDeployTaskRunning || _restoringUiState) return;
+  const req = _TAB_MODEL_REQUIREMENTS[mode];
+  if (!req) return;
+  const activeRaw = window._activeColabModelFolder || '';
+  const activeKey = _normalizeEngineKey(activeRaw);
+  if (!activeKey || activeKey === req.key) return;
+  _pendingTabModelReq = req;
+  const curEl = document.getElementById('tmsCurrentModel');
+  const tgtEl = document.getElementById('tmsTargetModel');
+  const noteEl = document.getElementById('tmsDriveNote');
+  const okBtn = document.getElementById('btnConfirmTabModelSwitch');
+  const inDrive = req.driveKeys.some(k => typeof savedDriveFolders !== 'undefined' && savedDriveFolders.has(k));
+  if (curEl) curEl.innerText = `🟢 ${window._activeColabModelDisplay || activeRaw}`;
+  if (tgtEl) tgtEl.innerText = req.title;
+  if (noteEl) {
+    noteEl.innerText = inDrive
+      ? '☁️ 已在 Google Drive 云盘就绪 · 点击下方按钮立即从云盘极速热加载（保留现有 G4 实例，不关机不掉卡）'
+      : '☁️ 将自动从云盘校验/拉取并热加载到当前 G4 实例（保留现有实例，不关机不掉卡）';
+  }
+  if (okBtn) {
+    okBtn.innerText = inDrive ? '🚀 立即从云盘加载' : '🚀 立即加载并切换';
+  }
+  const m = document.getElementById('tabModelSwitchModal');
+  if (m) m.style.display = 'flex';
 }
 
-async function grabPreviewToQwenChar() {
-  const imgEl = document.getElementById('mmImagePreview');
-  if (!imgEl || !imgEl.src || imgEl.style.display === 'none') {
-    alert('当前右侧预览区还没有图片哦（请先在 MiniMax-H3-Image 或历史记录里点选一张图片）！');
-    return;
-  }
-  try {
-    const resp = await fetch(imgEl.src);
-    const blob = await resp.blob();
-    const b64 = await new Promise((resolve, reject) => {
-      const rd = new FileReader();
-      rd.onload = () => resolve(String(rd.result || ''));
-      rd.onerror = reject;
-      rd.readAsDataURL(blob);
-    });
-    setQwenCharImage(b64);
-    if (typeof showGlobalCopyToast === 'function') showGlobalCopyToast('✅ 已将当前预览图载入【Qwen-Image-2.1 角色原图槽】！');
-  } catch (e) {
-    alert('载入当前预览图失败: ' + e);
-  }
+async function confirmTabModelSwitch() {
+  const req = _pendingTabModelReq;
+  closeTabModelSwitchModal();
+  if (!req) return;
+  selectPresetModel(req.cardId, req.repo, req.folder, req.pattern, true);
+  await startDeploy(false, false, 'G4');
 }
 
-function setQwenCustomPoseImage(b64, label) {
-  qwenCustomPoseB64 = b64 || '';
-  qwenSelectedPoseFile = '';
-  qwenSelectedPoseName = label || '自定义姿势参考图';
-  const badge = document.getElementById('qwenSelectedPoseBadge');
-  if (badge) {
-    badge.innerText = `✅ 已选: ${qwenSelectedPoseName}`;
-    badge.style.color = '#6ee7b7';
-    badge.style.borderColor = '#10b981';
-  }
-  renderQwenPoseGrid();
-}
-
-function onQwenCustomPoseUpload(inp) {
-  const f = inp && inp.files && inp.files[0];
-  if (!f) return;
-  const rd = new FileReader();
-  rd.onload = () => setQwenCustomPoseImage(String(rd.result || ''), f.name);
-  rd.readAsDataURL(f);
-}
-
-async function loadQwenPoseCatalog() {
-  if (Array.isArray(qwenPoseCatalog)) {
-    renderQwenPoseCats();
-    renderQwenPoseGrid();
-    return;
-  }
-  try {
-    const r = await fetch('/api/qwen_poses');
-    const d = await r.json();
-    qwenPoseCatalog = Array.isArray(d.items) ? d.items : [];
-  } catch (e) {
-    qwenPoseCatalog = [];
-  }
-  renderQwenPoseCats();
-  renderQwenPoseGrid();
-}
-
-function renderQwenPoseCats() {
-  const bar = document.getElementById('qwenPoseCatBar');
-  if (!bar || !Array.isArray(qwenPoseCatalog)) return;
-  const counts = {};
-  let curatedCnt = 0;
-  qwenPoseCatalog.forEach(it => {
-    counts[it.cat] = (counts[it.cat] || 0) + 1;
-    if (it.src_cat === '精选55') curatedCnt += 1;
-  });
-  const cats = [
-    ['ALL', `全部 (${qwenPoseCatalog.length})`],
-    ['CURATED', `🔥 精选 (${curatedCnt})`],
-    '站姿', '坐姿', '跪姿', '蹲姿与俯身', '躺卧', '芭蕾与动感', '特写互动', '格斗动感', '精选动作',
-  ];
-  bar.innerHTML = cats.map(c => {
-    const key = Array.isArray(c) ? c[0] : c;
-    const lbl = Array.isArray(c) ? c[1] : `${c} (${counts[c] || 0})`;
-    if (!Array.isArray(c) && !counts[c]) return '';
-    const act = qwenPoseActiveCat === key;
-    return `<button type="button" onclick="qwenPoseActiveCat='${key}';renderQwenPoseCats();renderQwenPoseGrid();" style="height:22px;padding:0 8px;border-radius:999px;border:1px solid ${act ? '#38bdf8' : '#334155'};background:${act ? 'rgba(56,189,248,0.22)' : '#0f172a'};color:${act ? '#e0f2fe' : '#94a3b8'};font-size:10.5px;font-weight:${act ? '800' : '600'};cursor:pointer;white-space:nowrap;">${lbl}</button>`;
-  }).join('');
-}
-
-function selectQwenPoseItem(file, name) {
-  qwenSelectedPoseFile = file;
-  qwenSelectedPoseName = name;
-  qwenCustomPoseB64 = '';
-  const badge = document.getElementById('qwenSelectedPoseBadge');
-  if (badge) {
-    badge.innerText = `✅ 已选: ${name}`;
-    badge.style.color = '#6ee7b7';
-    badge.style.borderColor = '#10b981';
-  }
-  renderQwenPoseGrid();
-}
-
-function renderQwenPoseGrid() {
-  const grid = document.getElementById('qwenPoseGrid');
-  if (!grid || !Array.isArray(qwenPoseCatalog)) return;
-  const kw = (((document.getElementById('inpQwenPoseSearch') || {}).value) || '').trim().toLowerCase();
-  const list = qwenPoseCatalog.filter(it => {
-    if (qwenPoseActiveCat === 'CURATED' && it.src_cat !== '精选55') return false;
-    if (qwenPoseActiveCat !== 'ALL' && qwenPoseActiveCat !== 'CURATED' && it.cat !== qwenPoseActiveCat) return false;
-    if (kw && !(String(it.name || '').toLowerCase().includes(kw) || String(it.cat || '').toLowerCase().includes(kw) || String(it.src_cat || '').toLowerCase().includes(kw))) return false;
-    return true;
-  });
-  if (!list.length) {
-    grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;color:#64748b;font-size:12px;padding:24px;">未匹配到姿势，请换个关键词或点右上角上传自定义姿势图</div>';
-    return;
-  }
-  grid.innerHTML = list.map(it => {
-    const sel = qwenSelectedPoseFile === it.file;
-    const safeName = String(it.name || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
-    const jsFile = String(it.file || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    const jsName = String(it.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    return `<div onclick="selectQwenPoseItem('${jsFile}','${jsName}')" title="${safeName} (${it.cat})" style="cursor:pointer;border-radius:7px;overflow:hidden;border:2px solid ${sel ? '#10b981' : '#334155'};background:#020617;display:flex;flex-direction:column;height:110px;box-sizing:border-box;">
-      <div style="position:relative;width:100%;height:88px;flex:0 0 88px;background:#f8fafc;overflow:hidden;display:flex;align-items:center;justify-content:center;">
-        <img loading="lazy" src="/api/qwen_pose_img/${encodeURIComponent(it.file)}" style="width:100%;height:100%;object-fit:contain;display:block;">
-        ${sel ? '<span style="position:absolute;top:2px;right:2px;background:#10b981;color:#020617;font-size:9px;font-weight:900;padding:1px 4px;border-radius:4px;line-height:1.1;">✔</span>' : ''}
-      </div>
-      <div style="height:20px;line-height:20px;padding:0 3px;font-size:9.5px;color:${sel ? '#6ee7b7' : '#cbd5e1'};font-weight:${sel ? '800' : '600'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;flex:0 0 20px;">${safeName}</div>
-    </div>`;
-  }).join('');
-}
-
-async function refreshQwenCloudLoras(showToast = false) {
-  try {
-    const r = await fetch('/api/qwen_loras');
-    const d = await r.json();
-    const loras = Array.isArray(d.loras) ? d.loras : [];
-    const labelMap = {
-      'chatrlabs-omni-lora-v0.1-bf16.safetensors': '🔥 ChatR Uncensored Omni LoRA (质感强化)',
-      'VNCCS_QI2_PoseStudioV1.1.safetensors': '🕺 VNCCS PoseStudio V1.1 (3D人偶控姿·稳定)',
-      'VNCCS_QI2_PoseStudioV3.safetensors': '🕺 VNCCS PoseStudio V3 (3D人偶控姿·新版)',
-      'Qwen-Image-2.1-NSFW-Image-Edit.safetensors': '✂️ NSFW Image Edit (保脸改图/换装专用)',
-      'chatrlabs-omni-turbo-8step-fp32.safetensors': '⚡ ChatR 8步 Turbo 加速 LoRA',
-    };
-    ['qwenLora1Select', 'qwenLora2Select'].forEach((sid, idx) => {
-      const sel = document.getElementById(sid);
-      if (!sel) return;
-      const curV = sel.value;
-      const firstOpt = idx === 0
-        ? '<option value="">🚫 不挂载主 LoRA (ChatR底模已自带无审查)</option>'
-        : '<option value="">🚫 无 (可叠加 Turbo / 自定义云盘 LoRA)</option>';
-      sel.innerHTML = firstOpt + loras.map(fn => {
-        const lbl = labelMap[fn] || `🔌 云盘自定义 LoRA: ${fn}`;
-        return `<option value="${fn.replace(/"/g, '&quot;')}">${lbl}</option>`;
-      }).join('');
-      if (loras.includes(curV) || curV === '') sel.value = curV;
-    });
-    if (showToast && typeof showGlobalCopyToast === 'function') {
-      showGlobalCopyToast(`✅ 已同步 ${loras.length} 个 Qwen-Image-2.1 LoRA${d.from_cloud ? '（含云盘实时扫描）' : '（内置预设）'}`);
-    }
-  } catch (e) {}
-}
-
-function applyQwenRecipe(kind) {
-  const stepsEl = document.getElementById('videoSteps');
-  const stepsLbl = document.getElementById('stepsValLabel');
-  const cfgEl = document.getElementById('qwenCfgInput');
-  const sampEl = document.getElementById('qwenSamplerSelect');
-  const schedEl = document.getElementById('qwenSchedulerSelect');
-  const l1 = document.getElementById('qwenLora1Select');
-  const l1s = document.getElementById('qwenLora1Str');
-  const l2 = document.getElementById('qwenLora2Select');
-  const l2s = document.getElementById('qwenLora2Str');
-  const resSel = document.getElementById('videoRes');
-  if (kind === 'author') {
-    if (stepsEl) stepsEl.value = 50;
-    if (stepsLbl) stepsLbl.innerText = '50 步';
-    if (cfgEl) cfgEl.value = '2.5';
-    if (sampEl) sampEl.value = 'er_sde';
-    if (schedEl) schedEl.value = 'beta';
-    if (l1 && !l1.value) l1.value = 'chatrlabs-omni-lora-v0.1-bf16.safetensors';
-    if (l1s) l1s.value = '1.0';
-    if (l2 && l2.value === 'chatrlabs-omni-turbo-8step-fp32.safetensors') l2.value = '';
-    if (resSel && currentImageEngine === 'qwen21') resSel.value = '1152x1728';
-  } else if (kind === 'turbo') {
-    if (stepsEl) stepsEl.value = 8;
-    if (stepsLbl) stepsLbl.innerText = '8 步';
-    if (cfgEl) cfgEl.value = '1.0';
-    if (sampEl) sampEl.value = 'euler';
-    if (schedEl) schedEl.value = 'simple';
-    if (l2) l2.value = 'chatrlabs-omni-turbo-8step-fp32.safetensors';
-    if (l2s) l2s.value = '1.0';
-  } else if (kind === 'pose') {
-    if (qwenSubMode !== 'pose') switchQwenImageSubMode('pose');
-    if (stepsEl) stepsEl.value = 25;
-    if (stepsLbl) stepsLbl.innerText = '25 步';
-    if (cfgEl) cfgEl.value = '1.0';
-    if (sampEl) sampEl.value = 'euler';
-    if (schedEl) schedEl.value = 'simple';
-    if (l1) l1.value = 'VNCCS_QI2_PoseStudioV1.1.safetensors';
-    if (l1s) l1s.value = '1.0';
-    if (resSel && currentImageEngine === 'qwen21') resSel.value = 'auto';
-  }
-}
-
-function applyQwenPromptTemplate(key) {
-  const el = document.getElementById('videoPrompt');
-  const sel = document.getElementById('qwenPromptTplSelect');
-  if (sel) sel.value = '';
-  if (!key || !el) return;
-  const tpls = {
-    l0_editorial: 'A hyper-realistic candid editorial photograph shot on 85mm f/1.4 lens at eye level. A 24-year-old East Asian woman with a slim oval face and long silky dark hair softly framing her shoulders, standing with weight on one leg, one hand resting gently on a stone balcony railing, turning her head slightly back over her shoulder toward the camera with a calm, serene gaze. Warm golden-hour sunlight filtering through sheer foliage with creamy circular bokeh in the background. Natural skin texture with delicate soft highlights and crisp catchlights in her eyes. Wearing a minimalist cream silk slip dress. 8k resolution, cinematic lighting, candid caught-in-the-moment atmosphere, photorealistic.',
-    l1_seaside: 'A hyper-realistic candid beach photograph shot on 50mm f/1.8 lens from a slightly low angle. A 23-year-old East Asian woman with wet dark hair clinging to her collarbones and shoulders, crouching gracefully on wet shoreline sand with knees apart and fingertips lightly touching the sand, looking calmly toward the lens. Late afternoon sunset golden light reflecting off ocean waves behind her. Her skin is glistening with fine water droplets, natural pores, and sunlit warmth. Wearing a damp dark emerald bikini with delicate straps. 8k resolution, cinematic natural lighting, candid caught-in-the-moment atmosphere, photorealistic anatomy.',
-    l2_lowangle: 'A hyper-realistic intimate boudoir photograph shot from a dramatic low angle on 35mm lens. A 24-year-old East Asian woman with tousled dark hair falling across her back, reclining on ivory linen bedding propped on one elbow with legs gracefully parted, gazing softly down toward the lens with parted lips. Warm afternoon sunlight casting slatted Venetian blind shadows across her silhouette and the bedroom wall. Her skin has natural glistening sheen, visible delicate texture, and warm subsurface glow. 8k resolution, cinematic warm chiaroscuro lighting, candid caught-in-the-moment atmosphere, photorealistic anatomy.',
-    l2_kneel_back: 'A hyper-realistic portrait photograph shot on 50mm f/1.4 lens from a three-quarter rear-side angle. A 24-year-old East Asian woman with long loose black hair, kneeling upright on a sunlit plush rug beside floor-to-ceiling sheer curtains, torso gently arched as she looks back over her shoulder with a quiet confident expression. Soft morning backlighting creating luminous rim light along her hair and shoulders. Natural luminous skin texture with subtle sheen. 8k resolution, cinematic lighting, candid atmosphere, photorealistic anatomy.',
-    edit_outfit: 'Keep the exact face, facial features, hairstyle, skin tone, and identity of <image 1> completely unchanged. Change her outfit to a sleek wine-red silk halter dress with delicate lace trim, set in a softly lit luxury hotel lounge at dusk with warm bokeh lights. Natural candid photograph, 8k resolution, photorealistic.',
-    pose_scene: 'Keep her exact face, hairstyle, and clothing details, placed in a warmly lit sunlit coastal villa terrace with soft afternoon shadows, natural skin texture, shallow depth of field, 8k candid photograph.',
-  };
-  if (tpls[key]) el.value = tpls[key];
-}
-
-function switchQwenImageSubMode(sub) {
-  qwenSubMode = (sub === 'edit' || sub === 'pose') ? sub : 't2i';
-  const btns = [
-    ['qwenSubBtnT2i', qwenSubMode === 't2i'],
-    ['qwenSubBtnEdit', qwenSubMode === 'edit'],
-    ['qwenSubBtnPose', qwenSubMode === 'pose'],
-  ];
-  btns.forEach(([id, act]) => {
-    const b = document.getElementById(id);
-    if (!b) return;
-    b.style.background = act ? '#0ea5e9' : 'transparent';
-    b.style.color = act ? '#ffffff' : '#94a3b8';
-    b.style.fontWeight = act ? '800' : '700';
-  });
-  const ws = document.getElementById('qwenMediaWorkspace');
-  const poseP = document.getElementById('qwenPoseLibraryPanel');
-  const editP = document.getElementById('qwenEditGuidePanel');
-  if (ws) ws.style.display = (qwenSubMode === 't2i') ? 'none' : 'grid';
-  if (poseP) poseP.style.display = (qwenSubMode === 'pose') ? 'flex' : 'none';
-  if (editP) editP.style.display = (qwenSubMode === 'edit') ? 'flex' : 'none';
-
-  const l1 = document.getElementById('qwenLora1Select');
-  const stepsEl = document.getElementById('videoSteps');
-  const stepsLbl = document.getElementById('stepsValLabel');
-  const cfgEl = document.getElementById('qwenCfgInput');
-  const sampEl = document.getElementById('qwenSamplerSelect');
-  const schedEl = document.getElementById('qwenSchedulerSelect');
-  const resSel = document.getElementById('videoRes');
-  if (qwenSubMode === 'pose') {
-    loadQwenPoseCatalog();
-    if (l1 && !String(l1.value || '').toLowerCase().includes('vnccs')) l1.value = 'VNCCS_QI2_PoseStudioV1.1.safetensors';
-    if (stepsEl) stepsEl.value = 25;
-    if (stepsLbl) stepsLbl.innerText = '25 步';
-    if (cfgEl) cfgEl.value = '1.0';
-    if (sampEl) sampEl.value = 'euler';
-    if (schedEl) schedEl.value = 'simple';
-    if (resSel && currentImageEngine === 'qwen21') resSel.value = 'auto';
-  } else if (qwenSubMode === 'edit') {
-    if (l1 && String(l1.value || '').toLowerCase().includes('vnccs')) l1.value = 'Qwen-Image-2.1-NSFW-Image-Edit.safetensors';
-    if (stepsEl) stepsEl.value = 30;
-    if (stepsLbl) stepsLbl.innerText = '30 步';
-    if (cfgEl) cfgEl.value = '2.5';
-    if (sampEl) sampEl.value = 'er_sde';
-    if (schedEl) schedEl.value = 'beta';
-    if (resSel && currentImageEngine === 'qwen21') resSel.value = 'auto';
-  } else {
-    if (l1 && String(l1.value || '').toLowerCase().includes('vnccs')) l1.value = '';
-    if (stepsEl) stepsEl.value = 50;
-    if (stepsLbl) stepsLbl.innerText = '50 步';
-    if (cfgEl) cfgEl.value = '2.5';
-    if (sampEl) sampEl.value = 'er_sde';
-    if (schedEl) schedEl.value = 'beta';
-    if (resSel && currentImageEngine === 'qwen21') resSel.value = '1152x1728';
-  }
-}
-
-function syncImageEngineVisuals() {
-  if (currentMiniMaxMode !== 'image') return;
-  const isQ = currentImageEngine === 'qwen21';
-  const swBar = document.getElementById('imageEngineSwitchBar');
-  const h3Row = document.getElementById('fusionStudioRow');
-  const qRow = document.getElementById('qwenImageStudioRow');
-  const btnH3 = document.getElementById('btnImgEngH3');
-  const btnQ = document.getElementById('btnImgEngQwen');
-  const chkH3 = document.getElementById('chkImgEngH3');
-  const chkQ = document.getElementById('chkImgEngQwen');
-  if (swBar) swBar.style.display = 'grid';
-  if (h3Row) h3Row.style.display = isQ ? 'none' : 'block';
-  if (qRow) qRow.style.display = isQ ? 'block' : 'none';
-  if (btnH3) {
-    btnH3.style.borderColor = isQ ? '#334155' : '#ec4899';
-    btnH3.style.background = isQ ? 'rgba(15,23,42,0.86)' : 'linear-gradient(135deg,rgba(236,72,153,0.26),rgba(147,51,234,0.22),rgba(15,23,42,0.95))';
-    btnH3.style.color = isQ ? '#cbd5e1' : '#fdf2f8';
-  }
-  if (btnQ) {
-    btnQ.style.borderColor = isQ ? '#38bdf8' : '#334155';
-    btnQ.style.background = isQ ? 'linear-gradient(135deg,rgba(14,165,233,0.28),rgba(99,102,241,0.24),rgba(15,23,42,0.95))' : 'rgba(15,23,42,0.86)';
-    btnQ.style.color = isQ ? '#f0f9ff' : '#cbd5e1';
-  }
-  if (chkH3) chkH3.style.display = isQ ? 'none' : 'inline';
-  if (chkQ) chkQ.style.display = isQ ? 'inline' : 'none';
-
-  const titleEl = document.getElementById('videoStudioTitle');
-  const badgeEl = document.getElementById('videoStudioBadge');
-  const pSecTitle = document.getElementById('promptSectionTitle');
-  const pSecSubHint = document.getElementById('promptSectionSubHint');
-  const tplSel = document.getElementById('h3ImageTemplateSelect');
-  const cleanMatteLbl = document.getElementById('lblCleanMatteWords');
-  const dirBtn = document.getElementById('btnOpenPortraitDirector');
-  const autoDirLbl = document.getElementById('lblAutoPortraitDirector');
-  const box4Wrap = document.getElementById('videoNegBoxWrap');
-  const stepsWrap = document.getElementById('stepsControlWrap');
-  const batchWrap = document.getElementById('batchControlWrap');
-  const specRowsCont = document.getElementById('specRowsContainer');
-  const specRow1 = document.getElementById('specRow1Grid');
-  const specRow2 = document.getElementById('specRow2ActionGrid');
-  const avSpecHint = document.getElementById('avatarSpecHint');
-  const pureImgTag = document.getElementById('h3ImagePureTag');
-  const btnImgGen = document.getElementById('btnImageOnlyGen');
-  const resSel = document.getElementById('videoRes');
-
-  if (isQ) {
-    if (titleEl) titleEl.innerText = '🎨 Qwen-Image-2.1 (满血BF16破限) 生图 · 保脸改图 · 170套3D人偶控姿势';
-    if (badgeEl) badgeEl.innerText = 'ChatR无审查BF16 + 官方BF16双切 + Heretic破限编码器 + VNCCS 3D控姿 + 双LoRA热叠加 (G4/H100/A100通吃)';
-    if (pSecTitle) pSecTitle.innerText = '2. Qwen-Image-2.1 画面提示词 (支持 7 要素作者结构 / 控姿场景补充)';
-    if (pSecSubHint) {
-      pSecSubHint.style.display = 'inline';
-      pSecSubHint.innerText = '（3D控姿模式可留空直接换姿势，或补充目标场景/光影/穿搭；文生图建议写满 7 要素细节）';
-    }
-    if (tplSel) tplSel.style.display = 'none';
-    if (cleanMatteLbl) cleanMatteLbl.style.display = 'none';
-    if (dirBtn) dirBtn.style.display = 'none';
-    if (autoDirLbl) autoDirLbl.style.display = 'none';
-    if (box4Wrap) box4Wrap.style.display = 'block';
-    if (stepsWrap) stepsWrap.style.display = 'flex';
-    if (batchWrap) batchWrap.style.display = 'flex';
-    if (specRowsCont) specRowsCont.style.display = 'block';
-    if (specRow1) {
-      specRow1.style.gridTemplateColumns = '1.3fr 1.15fr 1fr 1.15fr';
-      specRow1.style.marginBottom = '10px';
-    }
-    if (specRow2) specRow2.style.gridTemplateColumns = 'minmax(0, 1fr) 240px';
-    if (resSel && resSel.getAttribute('data-res-kind') !== 'qwen21') {
-      resSel.innerHTML = QWEN_IMAGE_RES_OPTIONS_HTML;
-      resSel.setAttribute('data-res-kind', 'qwen21');
-    }
-    if (avSpecHint) {
-      avSpecHint.style.display = 'block';
-      avSpecHint.innerText = '🎨 满血 BF16 常驻 30.2GB · 可一键切换 50步质感 / 8步Turbo / 25步3D控姿';
-    }
-    if (pureImgTag) {
-      pureImgTag.style.display = 'inline-flex';
-      pureImgTag.innerText = '🎨 Qwen-2.1 BF16';
-    }
-    if (btnImgGen) {
-      btnImgGen.style.background = 'linear-gradient(135deg, #0ea5e9, #8b5cf6)';
-      btnImgGen.style.borderColor = 'rgba(56,189,248,0.65)';
-      if (btnImgGen.getAttribute('data-running') !== '1') {
-        btnImgGen.innerText = '🎨 立即生成 Qwen-2.1 满血图';
-      }
-    }
-    refreshQwenCloudLoras(false);
-    if (qwenSubMode === 'pose') loadQwenPoseCatalog();
-  } else {
-    if (titleEl) titleEl.innerText = '📸 MiniMax-H3-Image (33B) 4K 写真生图 & 角色换脸换装二合一工作台';
-    if (badgeEl) badgeEl.innerText = '纯文生1680万像素4K直出 + 免Mask四宫格锁脸换装 + ArcFace二阶生物特征五官精修';
-    if (pSecTitle) pSecTitle.innerText = '2. 4K 写真画面提示词 & 换装补充要求';
-    if (pSecSubHint) {
-      pSecSubHint.style.display = 'inline';
-      pSecSubHint.innerText = '（未传上方参考图时直接按此提示词文生 4K 写真；已传参考图时作为服饰/动作/场景补充要求）';
-    }
-    if (tplSel) tplSel.style.display = 'inline-block';
-    if (cleanMatteLbl) cleanMatteLbl.style.display = 'inline-flex';
-    if (dirBtn) dirBtn.style.display = 'inline-flex';
-    if (autoDirLbl) autoDirLbl.style.display = 'inline-flex';
-    if (box4Wrap) box4Wrap.style.display = 'none';
-    if (stepsWrap) stepsWrap.style.display = 'none';
-    if (batchWrap) batchWrap.style.display = 'none';
-    if (specRowsCont) {
-      specRowsCont.style.display = 'grid';
-      specRowsCont.style.gridTemplateColumns = 'minmax(0, 1.22fr) minmax(0, 1.18fr)';
-      specRowsCont.style.gap = '10px';
-      specRowsCont.style.alignItems = 'center';
-    }
-    if (specRow1) {
-      specRow1.style.gridTemplateColumns = 'minmax(0, 1.6fr) minmax(0, 1fr)';
-      specRow1.style.marginBottom = '0';
-    }
-    if (specRow2) specRow2.style.gridTemplateColumns = 'minmax(0, 1fr) 215px';
-    if (resSel && resSel.getAttribute('data-res-kind') !== 'h3') {
-      resSel.innerHTML = H3_IMAGE_RES_OPTIONS_HTML;
-      resSel.setAttribute('data-res-kind', 'h3');
-    }
-    if (avSpecHint) {
-      avSpecHint.style.display = 'block';
-      avSpecHint.innerText = '⚡ 固定 6 步极速蒸馏 (CFG=1.0 · 免负面词)';
-    }
-    if (pureImgTag) {
-      pureImgTag.style.display = 'inline-flex';
-      pureImgTag.innerText = '🖼️ 4K原图直出';
-    }
-    if (btnImgGen) {
-      btnImgGen.style.background = 'linear-gradient(135deg, #ec4899, #9333ea)';
-      btnImgGen.style.borderColor = 'rgba(244,114,182,0.55)';
-      if (btnImgGen.getAttribute('data-running') !== '1') {
-        btnImgGen.innerText = '📸 立即生成 4K 写真图片';
-      }
-    }
-  }
-}
-
-function switchImageEngine(eng, silent = false) {
-  currentImageEngine = (eng === 'qwen21') ? 'qwen21' : 'h3';
-  try { localStorage.setItem('easycolab_image_engine', currentImageEngine); } catch (e) {}
-  syncImageEngineVisuals();
-  if (!silent && currentImageEngine === 'qwen21') {
-    switchQwenImageSubMode(qwenSubMode);
-  }
-}
-
-async function startQwenImage21Generate(forceInterruptLlm = false) {
-  const prompt = ((document.getElementById('videoPrompt') || {}).value || '').trim();
-  const negPrompt = ((document.getElementById('videoNegPrompt') || {}).value || '').trim();
-  if (qwenSubMode === 't2i' && !prompt) {
-    alert('请输入 Qwen-Image-2.1 画面提示词（或点上方「📝 作者级写词助手」一键套用模板）！');
-    return;
-  }
-  if (qwenSubMode === 'edit' && !qwenCharB64) {
-    alert('请先在左侧上传（或点「📋取预览」/「👩脸库」）载入一张【角色原图】！');
-    return;
-  }
-  if (qwenSubMode === 'pose') {
-    if (!qwenCharB64) {
-      alert('3D 控姿势模式请先在左侧上传（或点「📋取预览」）载入【角色原图】！');
-      return;
-    }
-    if (!qwenSelectedPoseFile && !qwenCustomPoseB64) {
-      alert('请先在右侧 170 套姿势库中点选一个姿势（或上传自定义 3D 姿势图）！');
-      return;
-    }
-  }
-
-  const resVal = ((document.getElementById('videoRes') || {}).value) || '1152x1728';
-  const steps = parseInt(((document.getElementById('videoSteps') || {}).value) || '50', 10) || 50;
-  const randSeed = Boolean((document.getElementById('videoRandSeed') || {}).checked);
-  const seedVal = randSeed ? -1 : (parseInt(((document.getElementById('videoSeed') || {}).value) || '42', 10) || 42);
-  const payload = {
-    mode: 'qwen_image',
-    image_engine: 'qwen21',
-    qwen_sub_mode: qwenSubMode,
-    qwen_base_model: ((document.getElementById('qwenBaseModelSelect') || {}).value) || 'chatr',
-    qwen_lora_1: ((document.getElementById('qwenLora1Select') || {}).value) || '',
-    qwen_lora_1_strength: parseFloat(((document.getElementById('qwenLora1Str') || {}).value) || '1.0') || 1.0,
-    qwen_lora_2: ((document.getElementById('qwenLora2Select') || {}).value) || '',
-    qwen_lora_2_strength: parseFloat(((document.getElementById('qwenLora2Str') || {}).value) || '0.8') || 0.8,
-    sampler_name: ((document.getElementById('qwenSamplerSelect') || {}).value) || 'er_sde',
-    scheduler: ((document.getElementById('qwenSchedulerSelect') || {}).value) || 'beta',
-    cfg: parseFloat(((document.getElementById('qwenCfgInput') || {}).value) || '2.5') || 2.5,
-    steps,
-    resolution: resVal,
-    batch_count: selectedBatchCount || 1,
-    seed: seedVal,
-    randomize_seed: randSeed,
-    prompt,
-    negative_prompt: negPrompt,
-    qwen_char_b64: qwenCharB64 || '',
-    qwen_pose_file: qwenSelectedPoseFile || '',
-    qwen_pose_b64: qwenCustomPoseB64 || '',
-    qwen_auto_clay_pose: Boolean((document.getElementById('chkQwenAutoClayPose') || {}).checked),
-    force_interrupt_llm: Boolean(forceInterruptLlm),
-  };
-
-  const st = document.getElementById('videoGenStatus');
-  const pWrap = document.getElementById('videoProgressWrap');
-  const pBar = document.getElementById('videoProgressBar');
-  setVideoBtnRunningState(true, '🛑 Qwen-2.1 出图中 (点击停止)');
-  if (pWrap) pWrap.style.display = 'block';
-  if (pBar) pBar.style.width = '8%';
-  if (st) {
-    st.innerText = `⏳ 已提交至 Qwen-Image-2.1 (满血BF16 · ${qwenSubMode.toUpperCase()}) 引擎，正在采样 (${steps}步 · CFG ${payload.cfg})...`;
-    st.style.color = '#38bdf8';
-  }
-  try {
-    const r = await fetch('/api/video_generate', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const d = await r.json();
-    if (d.llm_busy_shield) {
-      if (st) { st.innerText = '🛡️ 后台 LLM 正在推理中，已拦截等待您确认...'; st.style.color = '#f59e0b'; }
-      setVideoBtnRunningState(false);
-      openLlmBusyShieldModal(d, () => startQwenImage21Generate(true));
-      return;
-    }
-    if (!d.ok) {
-      if (st) { st.innerText = '❌ ' + (d.error || 'Qwen-Image-2.1 启动失败'); st.style.color = '#ef4444'; }
-      setVideoBtnRunningState(false);
-      return;
-    }
-    if (d.auto_switching) {
-      selectPresetModel('preset_qwen_image_21', 'chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized', 'Qwen-Image-2.1-Uncensored', '*.safetensors', true);
-      if (st && d.message) { st.innerText = d.message; st.style.color = '#f59e0b'; }
-    }
-    if (videoPollTimer) clearInterval(videoPollTimer);
-    videoPollTimer = setInterval(pollVideoStatus, 2000);
-  } catch (e) {
-    if (st) { st.innerText = '❌ 请求异常: ' + e; st.style.color = '#ef4444'; }
-    setVideoBtnRunningState(false);
-  }
-}
-
-function switchMiniMaxMode(mode) {
+function switchMiniMaxMode(mode, fromUserClick = false) {
   if (mode === 'fusion') mode = 'image';
   const prevMode = currentMiniMaxMode;
   currentMiniMaxMode = mode;
@@ -9668,8 +9768,6 @@ function switchMiniMaxMode(mode) {
   const imgRow = document.getElementById('h3ImageControlRow');
   const dramaRow = document.getElementById('autoDramaDirectorRow');
   const fusionRow = document.getElementById('fusionStudioRow');
-  const qwenRow = document.getElementById('qwenImageStudioRow');
-  const imgEngBar = document.getElementById('imageEngineSwitchBar');
   const ref2Row = document.getElementById('ref2vaStudioRow');
   const promptCard = document.getElementById('promptSectionCard');
   const specCard = document.getElementById('specSectionCard');
@@ -9677,9 +9775,7 @@ function switchMiniMaxMode(mode) {
   if (avRow) avRow.style.display = isAv ? 'grid' : 'none';
   if (imgRow) imgRow.style.display = 'none';
   if (dramaRow) dramaRow.style.display = isDrama ? 'block' : 'none';
-  if (imgEngBar) imgEngBar.style.display = isImg ? 'grid' : 'none';
-  if (fusionRow) fusionRow.style.display = (isImg && currentImageEngine !== 'qwen21') ? 'block' : 'none';
-  if (qwenRow) qwenRow.style.display = (isImg && currentImageEngine === 'qwen21') ? 'block' : 'none';
+  if (fusionRow) fusionRow.style.display = isImg ? 'block' : 'none';
   if (ref2Row) ref2Row.style.display = isRef2 ? 'block' : 'none';
   if (promptCard) promptCard.style.display = isDrama ? 'none' : 'block';
   if (specCard) specCard.style.display = isDrama ? 'none' : 'block';
@@ -9737,14 +9833,26 @@ function switchMiniMaxMode(mode) {
   const btnGen = document.getElementById('btnVideoGen');
   const btnImgGen = document.getElementById('btnImageOnlyGen');
   const resSel = document.getElementById('videoRes');
+  const resWrap = document.getElementById('resControlWrap');
+  syncBatchPillUnits(isImg);
+  if (resWrap && !isImg) resWrap.style.display = 'flex';
     if (resSel) {
-      if (isImg && prevMode !== 'image') {
-        resSel.innerHTML = (currentImageEngine === 'qwen21') ? QWEN_IMAGE_RES_OPTIONS_HTML : H3_IMAGE_RES_OPTIONS_HTML;
-        resSel.setAttribute('data-res-kind', currentImageEngine === 'qwen21' ? 'qwen21' : 'h3');
+      if (prevMode !== mode) {
+        window._lastAutoDetectedResKey = '';
+        window._userManualResOverride = false;
+        window._videoResWasAutoSet = false;
+        if (typeof _setAutoResMatchBadge === 'function') _setAutoResMatchBadge('');
+      }
+      if (isImg && (prevMode !== 'image' || resSel.getAttribute('data-res-kind') !== 'h3')) {
+        resSel.innerHTML = H3_IMAGE_RES_OPTIONS_HTML;
+        resSel.setAttribute('data-res-kind', 'h3');
+        if (!resSel.value) resSel.value = 'auto';
+        if (typeof syncH3AutoResOptionLabel === 'function') syncH3AutoResOptionLabel(false);
       } else if (!isImg && prevMode === 'image') {
         resSel.innerHTML = VIDEO_RES_OPTIONS_HTML;
         resSel.setAttribute('data-res-kind', 'video');
         if (isAv) resSel.value = '480x832';
+        else if (!resSel.value) resSel.value = '832x480';
       }
     }
   const loraBar = document.getElementById('h3SentinelLoraBar');
@@ -9771,44 +9879,50 @@ function switchMiniMaxMode(mode) {
     const r2ebHide = document.getElementById('ref2vaExtraPromptsToggleBar');
     if (r2ebHide) r2ebHide.style.display = 'none';
     if (stepsWrap) stepsWrap.style.display = 'none';
-    if (batchWrap) batchWrap.style.display = 'none';
+    if (batchWrap) batchWrap.style.display = 'flex';
     if (specRowsCont) {
       specRowsCont.style.display = 'grid';
-      specRowsCont.style.gridTemplateColumns = 'minmax(0, 1.22fr) minmax(0, 1.18fr)';
+      specRowsCont.style.gridTemplateColumns = 'minmax(0, 2.55fr) minmax(365px, 1.15fr)';
       specRowsCont.style.gap = '10px';
       specRowsCont.style.alignItems = 'center';
     }
     if (specRow1) {
-      specRow1.style.gridTemplateColumns = 'minmax(0, 1.6fr) minmax(0, 1fr)';
+      specRow1.style.gridTemplateColumns = 'minmax(0, 1.85fr) minmax(180px, 0.85fr) minmax(200px, 0.95fr)';
       specRow1.style.marginBottom = '0';
     }
     if (specRow2) {
-      specRow2.style.gridTemplateColumns = 'minmax(0, 1fr) 215px';
+      specRow2.style.gridTemplateColumns = 'minmax(0, 1fr) 236px';
     }
     if (framesInner) framesInner.style.display = 'none';
     if (sr2kLbl) sr2kLbl.style.display = 'none';
     if (pureImgTag) {
       pureImgTag.style.display = 'inline-flex';
-      pureImgTag.innerText = '🖼️ 4K原图直出';
+      pureImgTag.innerText = '🖼️ 4K直出';
     }
     if (avSpecHint) {
       avSpecHint.style.display = 'block';
-      avSpecHint.innerText = '⚡ 固定 6 步极速蒸馏 (CFG=1.0 · 免负面词)';
+      avSpecHint.innerText = '⚡ 6步蒸馏 · CFG=1.0';
     }
     if (btnImgGen) {
       btnImgGen.style.display = 'inline-flex';
       btnImgGen.style.flex = '1';
+      btnImgGen.style.background = 'linear-gradient(135deg, #ec4899, #9333ea)';
+      btnImgGen.style.borderColor = 'rgba(244,114,182,0.55)';
+      if (btnImgGen.getAttribute('data-running') !== '1') {
+        btnImgGen.innerText = '📸 立即生成 4K 写真图片';
+      }
     }
     if (btnGen) {
       btnGen.style.display = 'none';
     }
     if (pEl) {
-      pEl.rows = 3;
-      pEl.style.minHeight = '80px';
+      pEl.rows = 4;
+      pEl.style.minHeight = '112px';
     }
     syncFusionRoleDropdown();
     renderFusionTargetCards();
-    syncImageEngineVisuals();
+    if (typeof updateFusionRunBtnLabel === 'function') updateFusionRunBtnLabel();
+    if (typeof autoSyncSpecsFromPrompt === 'function') autoSyncSpecsFromPrompt({ forceResync: true });
   } else if (isAv) {
     if (loraBar) loraBar.style.display = 'none';
     if (titleEl) titleEl.innerText = '🎭 LongCat-Video-Avatar-1.6 数字人音频驱动视频创作工作台';
@@ -9913,6 +10027,10 @@ function switchMiniMaxMode(mode) {
       }
     }
     if (stepsWrap) stepsWrap.style.display = 'flex';
+    const spdSel = document.getElementById('selRef2vaSpeedMode');
+    if (spdSel) spdSel.style.display = isRef2 ? 'inline-block' : 'none';
+    if (typeof syncRef2vaStepsGuard === 'function') syncRef2vaStepsGuard(isRef2 && Boolean(fromUserClick));
+    if (isRef2 && typeof _updateRef2vaLongSplitUI === 'function') _updateRef2vaLongSplitUI();
     if (batchWrap) batchWrap.style.display = 'flex';
     if (specRowsCont) {
       specRowsCont.style.display = 'block';
@@ -9947,6 +10065,9 @@ function switchMiniMaxMode(mode) {
       const hasExtra = ['videoSoundPrompt', 'videoMusicPrompt', 'videoNegPrompt'].some(id => ((document.getElementById(id) || {}).value || '').trim().length > 0);
       _setRef2vaExtraPromptsOpen(hasExtra);
     }
+  }
+  if (fromUserClick && typeof maybePromptTabModelSwitch === 'function') {
+    maybePromptTabModelSwitch(mode);
   }
 }
 
@@ -10020,21 +10141,23 @@ function updateFusionRunBtnLabel() {
   }
 
   if (fusionBatchRunning) return;
-  let btnLabel = '📸 立即生成 4K 写真图片';
+  const bCnt = (typeof selectedBatchCount === 'number' && selectedBatchCount > 1) ? selectedBatchCount : 1;
+  const bTag = bCnt > 1 ? ` · ${bCnt}张` : '';
+  let btnLabel = bCnt > 1 ? `📸 立即连抽 ${bCnt} 张 4K 写真` : '📸 立即生成 4K 写真图片';
   let btnTitle = '生成原生 4K 高清写真大图';
   if (anySlot) {
     if (labels.length === 4) {
-      btnLabel = '🪄 一键四合一锁脸合成';
-      btnTitle = '一键四合一合成 (人脸+服饰+姿势+场景)';
+      btnLabel = `🪄 四合一锁脸合成${bTag}`;
+      btnTitle = `一键四合一合成 (人脸+服饰+姿势+场景${bTag})`;
     } else if (labels.length === 3) {
-      btnLabel = '🪄 一键三合一锁脸合成';
-      btnTitle = `一键三合一合成 (${labels.join('+')})`;
+      btnLabel = `🪄 三合一锁脸合成${bTag}`;
+      btnTitle = `一键三合一合成 (${labels.join('+')}${bTag})`;
     } else if (labels.length === 2) {
-      btnLabel = '🪄 一键二合一锁脸合成';
-      btnTitle = `一键二合一合成 (${labels.join('+')})`;
+      btnLabel = `🪄 二合一锁脸合成${bTag}`;
+      btnTitle = `一键二合一合成 (${labels.join('+')}${bTag})`;
     } else {
-      btnLabel = '🪄 立即锁脸换装生成';
-      btnTitle = '基于参考图进行免Mask像素级锁脸换装生成';
+      btnLabel = `🪄 锁脸换装生成${bTag}`;
+      btnTitle = `基于参考图进行免Mask像素级锁脸换装生成${bTag}`;
     }
   }
   if (btn) {
@@ -10090,6 +10213,7 @@ function renderFusionTargetCards() {
 
   fusionSlotsB64[1] = fusionTargetList[0] || fusionTargetList[1] || '';
   updateFusionRunBtnLabel();
+  if (typeof syncH3AutoResOptionLabel === 'function') syncH3AutoResOptionLabel(false);
   if (typeof saveUiWorkspaceStateDebounced === 'function') saveUiWorkspaceStateDebounced();
 }
 
@@ -10165,13 +10289,22 @@ function toggleFusionPoseOrigMode() {
   }
 }
 
-function onFusionDedicatedSlotFileChange(slotIdx, inputEl) {
-  const file = inputEl && inputEl.files && inputEl.files[0];
-  if (!file) return;
+function _loadFusionDedicatedSlotFileObj(slotIdx, file) {
+  if (!file || !String(file.type || '').startsWith('image/')) return;
   if (slotIdx === 0) {
     _clearStaleLibraryOutfitPromptOnUpload();
   } else if (slotIdx === 1) {
     _resetFusionPoseGuideUi();
+    window._lastPosewearPoseDesc = '';
+    window._lastPosewearPoseZh = '';
+    const propInp = document.getElementById('fusionPropsActionInput');
+    if (propInp && propInp.value && propInp.value.includes('【姿势】')) {
+      propInp.value = propInp.value.replace(/(\s*＋\s*)?【姿势】[^＋\n]+/g, '').replace(/^[\s＋+]+|[\s＋+]+$/g, '').trim();
+    }
+    const vpEl = document.getElementById('videoPrompt');
+    if (vpEl && vpEl.value && vpEl.value.includes('【姿势】')) {
+      vpEl.value = vpEl.value.replace(/(\s*＋\s*)?【姿势】[^＋\n]+/g, '').replace(/^[\s＋+]+|[\s＋+]+$/g, '').trim();
+    }
   }
   const reader = new FileReader();
   reader.onload = ev => {
@@ -10182,6 +10315,35 @@ function onFusionDedicatedSlotFileChange(slotIdx, inputEl) {
     renderFusionTargetCards();
   };
   reader.readAsDataURL(file);
+}
+
+function onFusionDedicatedSlotFileChange(slotIdx, inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (inputEl) inputEl.value = '';
+  if (!file) return;
+  _loadFusionDedicatedSlotFileObj(slotIdx, file);
+}
+
+function handleFusionSlotDrop(slotKind, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  const file = ev && ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (!file || !String(file.type || '').startsWith('image/')) return;
+  if (slotKind === 'face') {
+    const reader = new FileReader();
+    reader.onload = e => autoDetectAndFocusFaceSlot0(e.target.result);
+    reader.readAsDataURL(file);
+  } else if (slotKind === 'outfit') {
+    _loadFusionDedicatedSlotFileObj(0, file);
+  } else if (slotKind === 'pose') {
+    _loadFusionDedicatedSlotFileObj(1, file);
+  } else if (slotKind === 'scene') {
+    const reader = new FileReader();
+    reader.onload = e => setFusionSlotB64(2, e.target.result);
+    reader.readAsDataURL(file);
+  }
 }
 
 function clearFusionOutfitSlot() {
@@ -10257,27 +10419,94 @@ function onFusionTargetCardFileChange(slotIdx, inputEl) {
 function onFusionMultiFilesSelect(inputEl) {}
 function splitFusionTargetCardLeftRight(idx) {}
 
-function detectImageAspectRes(dataUrl) {
+function _calcH3Native4kFromDims(w, h) {
+  const safeW = Math.max(1, Number(w) || 3);
+  const safeH = Math.max(1, Number(h) || 4);
+  const ar = Math.min(2.22, Math.max(0.45, safeW / safeH));
+  const targetPx = 16800000;
+  const outW = Math.min(6144, Math.max(1024, Math.round(Math.sqrt(targetPx * ar) / 32) * 32));
+  const outH = Math.min(6144, Math.max(1024, Math.round(Math.sqrt(targetPx / ar) / 32) * 32));
+  const known = [
+    [16 / 9, '16:9'], [16 / 10, '16:10'], [3 / 2, '3:2'], [4 / 3, '4:3'], [5 / 4, '5:4'],
+    [1, '1:1'], [4 / 5, '4:5'], [3 / 4, '3:4'], [2 / 3, '2:3'], [10 / 16, '10:16'], [9 / 16, '9:16'],
+  ];
+  let bestTag = '';
+  let bestDiff = 999;
+  for (const [kAr, kName] of known) {
+    const diff = Math.abs(ar - kAr) / kAr;
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestTag = kName;
+    }
+  }
+  const ratioTag = bestDiff <= 0.045 ? bestTag : `${ar.toFixed(2)}:1`;
+  const orientTag = outW > outH * 1.05 ? '横版4K' : (outH > outW * 1.05 ? '竖版4K' : '方形4K');
+  return {
+    res: `${outW}x${outH}`,
+    w: outW,
+    h: outH,
+    ratioTag,
+    orientTag,
+  };
+}
+
+function detectImageAspectInfo(dataUrl) {
   return new Promise(resolve => {
     if (!dataUrl) {
-      resolve('1152x2048');
+      resolve(_calcH3Native4kFromDims(3, 4));
       return;
     }
     const img = new Image();
     img.onload = () => {
-      const w = img.naturalWidth || img.width || 1000;
-      const h = img.naturalHeight || img.height || 1000;
-      if (h > w * 1.12) {
-        resolve('1152x2048');
-      } else if (w > h * 1.12) {
-        resolve('2048x1152');
-      } else {
-        resolve('1152x2048');
-      }
+      const w = img.naturalWidth || img.width || 3;
+      const h = img.naturalHeight || img.height || 4;
+      resolve(_calcH3Native4kFromDims(w, h));
     };
-    img.onerror = () => resolve('1152x2048');
+    img.onerror = () => resolve(_calcH3Native4kFromDims(3, 4));
     img.src = dataUrl;
   });
+}
+
+function detectImageAspectRes(dataUrl) {
+  return detectImageAspectInfo(dataUrl).then(info => info.res);
+}
+
+let _h3AutoResSyncToken = 0;
+async function syncH3AutoResOptionLabel(switchToAuto = false) {
+  const resSel = document.getElementById('videoRes');
+  if (!resSel || resSel.getAttribute('data-res-kind') !== 'h3') return;
+  const autoOpt = Array.from(resSel.options || []).find(o => o.value === 'auto');
+  if (!autoOpt) return;
+  const token = ++_h3AutoResSyncToken;
+  let refData = '';
+  let refLabel = '';
+  if (fusionSlotsB64[2]) {
+    refData = fusionSlotsB64[2];
+    refLabel = '④ 场景图';
+  } else if (fusionTargetList[1]) {
+    refData = fusionTargetList[1];
+    refLabel = '③ 姿势图';
+  } else if (fusionTargetList[0]) {
+    refData = fusionTargetList[0];
+    refLabel = '② 服饰图';
+  } else if (fusionFaceOrigB64 || fusionSlotsB64[0]) {
+    refData = fusionFaceOrigB64 || fusionSlotsB64[0];
+    refLabel = '① 参考图';
+  }
+  if (!refData) {
+    autoOpt.textContent = '📐 自动跟随 ④ 场景图 / 参考图比例 (纯文生默认 3552×4736 · 3:4 4K)';
+    return;
+  }
+  const info = await detectImageAspectInfo(refData);
+  if (token !== _h3AutoResSyncToken) return;
+  autoOpt.textContent = `📐 自动跟随 ${refLabel} 比例 (${info.w}×${info.h} · ${info.ratioTag} ${info.orientTag})`;
+  if (switchToAuto) {
+    resSel.value = 'auto';
+    window._videoResWasAutoSet = false;
+    window._userManualResOverride = false;
+    if (typeof _setAutoResMatchBadge === 'function') _setAutoResMatchBadge('');
+    if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+  }
 }
 
 function switchFusionSubMode(subMode) {
@@ -10347,6 +10576,7 @@ function toggleFusionFaceCropMode() {
 
 function onFusionSlotFileChange(slotIdx, inputEl) {
   const file = inputEl && inputEl.files && inputEl.files[0];
+  if (inputEl) inputEl.value = '';
   if (!file) return;
   const reader = new FileReader();
   reader.onload = ev => {
@@ -10376,6 +10606,10 @@ function setFusionSlotB64(slotIdx, dataUrl) {
     if (empEl) empEl.style.display = 'block';
   }
   updateFusionRunBtnLabel();
+  if (typeof syncH3AutoResOptionLabel === 'function') {
+    const autoFollowScene = (slotIdx === 2 && Boolean(dataUrl) && !_restoringUiState);
+    syncH3AutoResOptionLabel(autoFollowScene);
+  }
   if (typeof saveUiWorkspaceStateDebounced === 'function') saveUiWorkspaceStateDebounced();
 }
 
@@ -10478,13 +10712,26 @@ function buildFusionRefsAndPrompt(targetListForJob) {
     clean_shaven: 'Clean-shaven smooth jawline with no beard or mustache.',
   };
 
+  let customExtraTxt = extraTxt;
+  if (window._lastPosewearOutfitZh && customExtraTxt.includes(window._lastPosewearOutfitZh)) {
+    customExtraTxt = customExtraTxt.replace(`【服饰】${window._lastPosewearOutfitZh}`, '');
+  } else if (customExtraTxt.includes('【服饰】')) {
+    customExtraTxt = customExtraTxt.replace(/【服饰】[^＋\n]+/g, '');
+  }
+  if (window._lastPosewearPoseZh && customExtraTxt.includes(window._lastPosewearPoseZh)) {
+    customExtraTxt = customExtraTxt.replace(`【姿势】${window._lastPosewearPoseZh}`, '');
+  } else if (customExtraTxt.includes('【姿势】')) {
+    customExtraTxt = customExtraTxt.replace(/【姿势】[^＋\n]+/g, '');
+  }
+  customExtraTxt = customExtraTxt.replace(/^[\s＋+，,。；;]+|[\s＋+，,。；;]+$/g, '').trim();
+
   const extraMods = [
     frameVal !== 'keep_target_frame' ? frameMap[frameVal] : '',
     exprVal !== 'keep_orig' ? `Facial expression: ${exprMap[exprVal]}` : '',
     gazeVal !== 'keep_target' ? `Gaze: ${gazeMap[gazeVal]}` : '',
     bodyVal !== 'standard' ? `Body build: ${bodyMap[bodyVal]}` : '',
     accMap[accVal] || '',
-    extraTxt ? `Additional requirements: ${extraTxt}` : '',
+    customExtraTxt ? `Additional requirements: ${customExtraTxt}` : '',
     lightVal !== 'keep_target_light' ? lightMap[lightVal] : '',
   ].filter(Boolean).join('. ');
   const styleTail = extraMods ? ` ${extraMods}.` : '';
@@ -10493,9 +10740,36 @@ function buildFusionRefsAndPrompt(targetListForJob) {
   // 将【服装/姿势目标图】放在 image_1 (<Picture 1> = 待编辑的空间与姿势底图)，将【人脸照】放在 image_2 (<Picture 2> = 脸型与五官身份源)！
   if (hasFace && targets.length === 1) {
     const poseOrOutfitB64 = targets[0];
+    const singleIsPose = !fusionTargetList[0] && Boolean(fusionTargetList[1]);
     const isOutfitMode = (currentFusionSubMode === 'tryon') || (hairVal === 'keep_face_hair');
     const personRefB64 = (isOutfitMode && fusionFaceOrigB64) ? fusionFaceOrigB64 : faceB64;
     const outfitHint = window._lastPosewearOutfitDesc ? ` (${window._lastPosewearOutfitDesc})` : '';
+    const poseHintA = window._lastPosewearPoseDesc ? ` (${window._lastPosewearPoseDesc})` : '';
+    if (singleIsPose) {
+      const refs = hasScene ? [poseOrOutfitB64, personRefB64, sceneB64] : [poseOrOutfitB64, personRefB64];
+      const isHbA = /半身|上半身|特写|upper[\s-]?body|half[\s-]?body|upper80/i.test(window._lastPosewearPoseDesc || extraTxt || '');
+      const framA = isHbA
+        ? 'Generate a half-body / upper-body photorealistic DSLR portrait (strictly matching the exact framing of <Picture 1>)'
+        : 'Generate a full-body photorealistic DSLR portrait';
+      const prompt = hasScene
+        ? (
+          `Edit <Picture 1>. The exact body pose, limb geometry, leg/knee angles, torso orientation, arm/hand placement, head tilt, and camera angle${poseHintA} in <Picture 1> is <Subject 1>. ` +
+          "The real person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. " +
+          "The exact room interior, background environment, architecture, and ambient lighting in <Picture 3> is <Subject 3>. " +
+          `${framA} of <Subject 2> from <Picture 2> strictly locked to the exact body silhouette, limb positions, and camera angle of <Subject 1> from <Picture 1>, naturally photographed inside <Subject 3> (<Picture 3>). ` +
+          "Completely replace the blank background of <Picture 1> by naturally adapting the camera height, lens perspective, and floor horizon of <Picture 3> to match <Picture 1>'s viewpoint so the room floor/surface extends seamlessly underneath her body, hips, supporting hands, and feet with real physical weight and grounded contact shadows (NEVER floating in mid-air and NEVER pasted oversized against the ceiling or walls), while preserving the authentic interior materials, furniture style, and warm directional lighting of <Picture 3>. " +
+          "Render 100% real human skin and natural clothing with ZERO sketch lines, ZERO wireframe outlines, and ZERO clay mannequin texture, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged." +
+          styleTail
+        )
+        : (
+          `Edit <Picture 1>. The exact body pose, limb geometry, leg/knee angles, torso orientation, arm/hand placement, head tilt, and camera angle${poseHintA} in <Picture 1> is <Subject 1>. ` +
+          "The real person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. " +
+          `${framA} of <Subject 2> from <Picture 2> strictly locked to the exact body silhouette, limb positions, and camera angle of <Subject 1> from <Picture 1>. ` +
+          "Render 100% real human skin and natural clothing with ZERO sketch lines, ZERO wireframe outlines, and ZERO clay mannequin texture, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background." +
+          styleTail
+        );
+      return {refs, prompt, poseFirst: true};
+    }
     if (hasScene) {
       const refs = [poseOrOutfitB64, personRefB64, sceneB64];
       const hairInstruction = (hairVal === 'keep_target_hair' && currentFusionSubMode !== 'tryon')
@@ -10509,7 +10783,7 @@ function buildFusionRefsAndPrompt(targetListForJob) {
         "Naturally complete <Subject 2>'s full head, hairstyle, neck, shoulders, arms, hands, torso, and legs wearing <Subject 1>, relit naturally by <Picture 3>." +
         styleTail
       );
-      return {refs, prompt};
+      return {refs, prompt, poseFirst: false};
     }
 
     const refs = [poseOrOutfitB64, personRefB64];
@@ -10522,7 +10796,7 @@ function buildFusionRefsAndPrompt(targetListForJob) {
         "while keeping the original background, lighting, body posture, hairstyle, and exact clothing of <Picture 1> 100% preserved and unchanged." +
         styleTail
       );
-      return {refs, prompt};
+      return {refs, prompt, poseFirst: false};
     }
 
     const prompt = (
@@ -10532,52 +10806,58 @@ function buildFusionRefsAndPrompt(targetListForJob) {
       "Naturally complete her head, hairstyle, neck, shoulders, arms, hands, torso, and legs in a clean studio background matching <Picture 1>, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged." +
       styleTail
     );
-    return {refs, prompt};
+    return {refs, prompt, poseFirst: false};
   }
 
   // 情形 B：多图合并为 1 张 (人脸 + 服饰 + 姿势 3合1，或 + 场景 4合1)
+  // 核心空间锁姿原则：将【③ 姿势参考图】置顶为 <Picture 1> (空间姿态/机位绝对锚点)，<Picture 2> = 人脸，<Picture 3> = 服饰，<Picture 4> = 场景！
   if (hasFace && targets.length >= 2) {
     const isOutfitMode = (currentFusionSubMode === 'tryon') || (hairVal === 'keep_face_hair');
     const personRefB64 = (isOutfitMode && fusionFaceOrigB64) ? fusionFaceOrigB64 : faceB64;
     let outfitDescRaw = window._lastPosewearOutfitDesc || '';
     let poseDescRaw = window._lastPosewearPoseDesc || '';
-    if (!outfitDescRaw && propsTxt) {
-      const mO = propsTxt.match(/【服饰】([^＋]+)/);
+    if (!outfitDescRaw && extraTxt) {
+      const mO = extraTxt.match(/【服饰】([^＋\n]+)/);
       if (mO && mO[1]) outfitDescRaw = mO[1].trim();
     }
-    if (!poseDescRaw && propsTxt) {
-      const mP = propsTxt.match(/【姿势】([^＋]+)/);
+    if (!poseDescRaw && extraTxt) {
+      const mP = extraTxt.match(/【姿势】([^＋\n]+)/);
       if (mP && mP[1]) poseDescRaw = mP[1].trim();
     }
     const outfitHint = outfitDescRaw ? ` (${outfitDescRaw})` : '';
     const poseHint = poseDescRaw ? ` (${poseDescRaw})` : '';
-    const isHalfBodyPose = /半身|上半身|特写|upper[\s-]?body|half[\s-]?body|upper80/i.test(poseDescRaw || propsTxt || '');
+    const isHalfBodyPose = /半身|上半身|特写|upper[\s-]?body|half[\s-]?body|upper80/i.test(poseDescRaw || extraTxt || '');
     const framingPhrase = isHalfBodyPose
-      ? 'Generate a half-body / upper-body photorealistic portrait (from waist/hips up, strictly matching the half-body camera framing of <Picture 3>)'
-      : 'Generate a full-body photorealistic portrait';
-    const refs = [targets[0], personRefB64, ...targets.slice(1), ...(hasScene ? [sceneB64] : [])];
+      ? 'Generate a half-body / upper-body photorealistic DSLR portrait (from waist/hips up, strictly matching the exact camera framing and pose of <Picture 1>)'
+      : 'Generate a full-body photorealistic DSLR portrait';
+    // <Picture 1> = ③ 姿势图 (targets[1]), <Picture 2> = ① 人脸, <Picture 3> = ② 服饰 (targets[0]), <Picture 4> = ④ 场景
+    const poseB64 = targets[1];
+    const outfitB64 = targets[0];
+    const refs = [poseB64, personRefB64, outfitB64, ...(hasScene ? [sceneB64] : [])];
     if (hasScene) {
-      const sceneIdx = targets.length + 2;
       const prompt = (
-        `Edit <Picture 1>. The complete clothing outfit and accessories${outfitHint} in <Picture 1> is <Subject 1>. ` +
-        `The person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. ` +
-        `The body posture, limb positions, and camera angle${poseHint} in <Picture 3> is <Subject 3>. ` +
-        `The real-world background environment, architecture, and ambient lighting in <Picture ${sceneIdx}> is <Subject ${sceneIdx}>. ` +
-        `${framingPhrase} of <Subject 2> from <Picture 2> wearing ONLY the exact complete clothing outfit and accessories <Subject 1> from <Picture 1> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 1>), strictly posed in the exact body posture, arm/hand gesture, and camera angle <Subject 3> from <Picture 3>, placed naturally inside the background environment <Subject ${sceneIdx}> (<Picture ${sceneIdx}>) with realistic spatial perspective, grounded shadows, and ambient lighting matching <Picture ${sceneIdx}>. ` +
-        `Render realistic human skin texture (do NOT draw mannequin wireframe sketch lines on the skin), keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged.` +
+        `Edit <Picture 1>. The exact body pose, limb geometry, leg and knee positions, foot placement, torso facing direction, arm and hand gestures, head tilt, and camera angle${poseHint} of the figure in <Picture 1> is <Subject 1>. ` +
+        `The real woman (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. ` +
+        `The complete clothing outfit, stockings, shoes, and accessories${outfitHint} in <Picture 3> is <Subject 3> (extract ONLY the garment design, fabric, color, and footwear from <Picture 3>; strictly do NOT copy the standing posture or grey background of <Picture 3>). ` +
+        `The exact indoor/outdoor room background, floor, walls, furniture, color temperature, and directional sunlight lighting in <Picture 4> is <Subject 4>. ` +
+        `${framingPhrase} transforming the pose template <Subject 1> in <Picture 1> into the real photorealistic woman <Subject 2> from <Picture 2>, preserving the 100% pixel-accurate body posture, exact bent/raised knee angles, torso orientation, head angle, arm and hand placement, and exact camera viewpoint of <Picture 1> without turning her sideways or changing the pose. ` +
+        `Dress her ONLY in the exact clothing outfit and accessories <Subject 3> from <Picture 3> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 3>). ` +
+        `Completely replace the blank white/grey background of <Picture 1> by naturally adapting the camera height, focal distance, and floor horizon of <Subject 4> (<Picture 4>) to match the exact pose and camera viewpoint of <Picture 1> so the room floor extends seamlessly underneath her hips, supporting hand, knees, and feet with realistic physical weight and grounded contact shadows — NEVER floating in mid-air and NEVER pasted oversized against the ceiling or wardrobe. Keep the authentic room materials, wardrobe/walls, bed/furniture elements, warm directional sunlight beams, and natural ambient color palette of <Picture 4> in realistic human-scale photographic perspective. ` +
+        `Render 100% real photographic human skin, natural hair, and realistic fabric drape with ZERO black sketch lines, ZERO wireframe outlines, and ZERO clay mannequin texture, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged.` +
         styleTail
       );
-      return {refs, prompt};
+      return {refs, prompt, poseFirst: true};
     }
     const prompt = (
-      `Edit <Picture 1>. The complete clothing outfit and accessories${outfitHint} in <Picture 1> is <Subject 1>. ` +
-      `The person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. ` +
-      `The body posture, limb positions, and camera angle${poseHint} in <Picture 3> is <Subject 3>. ` +
-      `${framingPhrase} of <Subject 2> from <Picture 2> wearing ONLY the exact complete clothing outfit and accessories <Subject 1> from <Picture 1> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 1>), strictly posed in the exact body posture, arm/hand gesture, and camera angle <Subject 3> from <Picture 3>. ` +
-      `Render realistic human skin texture (do NOT draw mannequin wireframe sketch lines on the skin), keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background.` +
+      `Edit <Picture 1>. The exact body pose, limb geometry, leg and knee positions, foot placement, torso facing direction, arm and hand gestures, head tilt, and camera angle${poseHint} of the figure in <Picture 1> is <Subject 1>. ` +
+      `The real woman (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. ` +
+      `The complete clothing outfit, stockings, shoes, and accessories${outfitHint} in <Picture 3> is <Subject 3> (extract ONLY the garment design, fabric, color, and footwear from <Picture 3>; strictly do NOT copy the standing posture of <Picture 3>). ` +
+      `${framingPhrase} transforming the pose template <Subject 1> in <Picture 1> into the real photorealistic woman <Subject 2> from <Picture 2>, preserving the 100% pixel-accurate body posture, exact bent/raised knee angles, torso orientation, head angle, arm and hand placement, and exact camera viewpoint of <Picture 1>. ` +
+      `Dress her ONLY in the exact clothing outfit and accessories <Subject 3> from <Picture 3> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 3>). ` +
+      `Render 100% real photographic human skin, natural hair, and realistic fabric drape with ZERO black sketch lines, ZERO wireframe outlines, and ZERO clay mannequin texture, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background.` +
       styleTail
     );
-    return {refs, prompt};
+    return {refs, prompt, poseFirst: true};
   }
 
   // 情形 C：仅有人脸/人物图 + 场景图 (无新服装图)
@@ -10613,32 +10893,7 @@ function buildFusionRefsAndPrompt(targetListForJob) {
 }
 
 function renderFusionBatchGallery() {
-  const bar = document.getElementById('fusionBatchResultsBar');
-  if (!bar) return;
-  if (!fusionBatchCompletedFiles.length) {
-    bar.style.display = 'none';
-    if (typeof saveUiWorkspaceStateDebounced === 'function') saveUiWorkspaceStateDebounced();
-    return;
-  }
-  bar.style.display = 'block';
-  if (typeof saveUiWorkspaceStateDebounced === 'function') saveUiWorkspaceStateDebounced();
-  bar.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-      <span style="font-size:12px;font-weight:800;color:#e9d5ff;">🖼️ 本次合成完成画廊 (共 ${fusionBatchCompletedFiles.length} 张 · 点击任意缩略图即可在下方大屏查看、设为角色定妆或送入数字人说话)：</span>
-      <button type="button" onclick="fusionBatchCompletedFiles=[];renderFusionBatchGallery();" style="padding:1px 7px;font-size:10.5px;border-radius:4px;border:1px solid #475569;background:transparent;color:#94a3b8;cursor:pointer;">✕ 收起画廊</button>
-    </div>
-    <div style="display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;">
-      ${fusionBatchCompletedFiles.map((fname, i) => {
-        const url = `/api/local_video_file?name=${encodeURIComponent(fname)}`;
-        return `
-          <div onclick="playHistoryVideo('${escapeHtmlAttr(fname)}')" style="cursor:pointer;padding:5px;border-radius:8px;background:#0f172a;border:1.5px solid #c084fc;display:flex;flex-direction:column;align-items:center;gap:4px;min-width:118px;max-width:140px;flex-shrink:0;" title="点击在下方大屏预览 ${escapeHtmlAttr(fname)}">
-            <img src="${url}" style="width:108px;height:82px;object-fit:contain;border-radius:5px;background:#020617;">
-            <span style="font-size:10.5px;font-weight:700;color:#f3e8ff;">✅ 成片 #${i + 1}</span>
-          </div>
-        `;
-      }).join('')}
-    </div>
-  `;
+  // 重复画廊已移除，所有生成成片统一实时显示在下方「生成结果预览 + 本地历史」
 }
 
 async function stopFusionBatchGenerate() {
@@ -10648,11 +10903,13 @@ async function stopFusionBatchGenerate() {
   const btn = document.getElementById('btnRunFusionStudio');
   const stopBtn = document.getElementById('btnStopFusionStudio');
   const stEl = document.getElementById('fusionStudioStatusText');
+  const fWrap = document.getElementById('fusionProgressWrap');
+  if (fWrap) fWrap.style.display = 'none';
   if (btn) btn.disabled = false;
   if (stopBtn) stopBtn.style.display = 'none';
   updateFusionRunBtnLabel();
   if (stEl) {
-    stEl.innerText = '🛑 已停止当前合成队列（已生成的图片已保存在下方画廊与 ~/Movies/EasyColab/）';
+    stEl.innerText = '🛑 已停止当前合成队列（已完成成片均已保存在下方「本地历史」与输出目录）';
     stEl.style.color = '#f59e0b';
   }
 }
@@ -10668,6 +10925,7 @@ function waitForSingleFusionJobCompletion(jobIdx, totalJobs, prevLatestFile) {
     let sawRemoteRunning = false;
     let pollTicks = 0;
     let pollInFlight = false;
+    let lastLiveBatchCount = 0;
 
     const timer = setInterval(async () => {
       if (pollInFlight) return;
@@ -10689,7 +10947,7 @@ function waitForSingleFusionJobCompletion(jobIdx, totalJobs, prevLatestFile) {
           const swPct = typeof d.pct === 'number' ? Math.max(8, Math.min(96, d.pct)) : 15;
           if (fBar) fBar.style.width = `${swPct}%`;
           if (stEl) {
-            stEl.innerText = `🔄 [第 ${jobIdx}/${totalJobs} 张] ${d.message || '正在自动切换装载 MiniMax-H3-Image 图像引擎...'}`;
+            stEl.innerText = `🔄 [第 ${jobIdx}/${totalJobs} 组] ${d.message || '正在自动切换装载 MiniMax-H3-Image 图像引擎...'}`;
             stEl.style.color = '#f59e0b';
           }
           return;
@@ -10697,14 +10955,21 @@ function waitForSingleFusionJobCompletion(jobIdx, totalJobs, prevLatestFile) {
 
         if (d.running) {
           sawRemoteRunning = true;
+          const curBatchList = Array.isArray(d.completed_videos) ? d.completed_videos : [];
+          if (curBatchList.length > lastLiveBatchCount) {
+            lastLiveBatchCount = curBatchList.length;
+            loadLocalVideoHistory(true);
+          }
           const jobPct = typeof d.pct === 'number' ? Math.max(10, Math.min(99, d.pct)) : 35;
           const overallPct = Math.round(((jobIdx - 1) * 100 + jobPct) / totalJobs);
+          const curBatchTotal = Math.max(1, parseInt(d.batch_count || 1, 10) || 1);
+          const batchHint = curBatchTotal > 1 ? ` · 连抽 ${Math.min(curBatchTotal, (parseInt(d.batch_idx || 0, 10) || 0) + 1)}/${curBatchTotal}张` : '';
           if (fBar) fBar.style.width = `${overallPct}%`;
           if (tBar) { tBar.className = 'progress-fill'; tBar.style.width = `${overallPct}%`; }
-          if (tLabel) tLabel.innerText = `⏳ 角色合成总进度 (${jobIdx}/${totalJobs}张)：${overallPct}%`;
+          if (tLabel) tLabel.innerText = `⏳ 角色合成总进度 (${jobIdx}/${totalJobs}${batchHint})：${overallPct}%`;
           if (tSpeed) tSpeed.innerText = `总进度 ${overallPct}%`;
           if (stEl) {
-            stEl.innerText = `⏳ [正在合成第 ${jobIdx} / ${totalJobs} 张] ${d.message || '正在执行 33B 多图主语解耦采样...'} (总进度 ${overallPct}%)`;
+            stEl.innerText = `⏳ [正在合成${batchHint || `第 ${jobIdx}/${totalJobs} 张`}] ${d.message || '正在执行 33B 多图主语解耦采样...'} (总进度 ${overallPct}%)`;
             stEl.style.color = '#fbbf24';
           }
           return;
@@ -10715,14 +10980,24 @@ function waitForSingleFusionJobCompletion(jobIdx, totalJobs, prevLatestFile) {
           return;
         }
 
+        const allDone = Array.isArray(d.completed_videos)
+          ? d.completed_videos.map(x => (typeof x === 'object' && x ? (x.name || '') : String(x || ''))).filter(Boolean)
+          : [];
+        const newBatchFiles = allDone.filter(fn => fn && fn !== prevLatestFile);
+
         // d.running === false
         if (d.error) {
           clearInterval(timer);
+          const isManualCancel = String(d.error).includes('已手动停止');
+          if (isManualCancel && newBatchFiles.length > 0) {
+            resolve({ok: true, cancelled: true, files: newBatchFiles, latest: newBatchFiles[newBatchFiles.length - 1]});
+            return;
+          }
           resolve({ok: false, error: d.error});
           return;
         }
 
-        const hasNewFile = Boolean(d.latest_video && d.latest_video !== prevLatestFile);
+        const hasNewFile = Boolean((d.latest_video && d.latest_video !== prevLatestFile) || newBatchFiles.length > 0);
         if (sawAutoSwitching && !sawRemoteRunning && !hasNewFile) {
           clearInterval(timer);
           resolve({ok: false, need_resubmit: true});
@@ -10731,12 +11006,14 @@ function waitForSingleFusionJobCompletion(jobIdx, totalJobs, prevLatestFile) {
         // 必须真正拿到了新生成的图片文件 (hasNewFile) 或远端确实已完成运行且超过最小等待周期才结束，彻底杜绝提前退出或重复触发第2张！
         if (hasNewFile || (sawRemoteRunning && pollTicks >= 4) || pollTicks >= 80) {
           clearInterval(timer);
-          const doneFiles = hasNewFile
-            ? [d.latest_video]
-            : (Array.isArray(d.completed_videos) && d.completed_videos.length
-                ? [d.completed_videos[d.completed_videos.length - 1]]
-                : (d.latest_video ? [d.latest_video] : []));
-          resolve({ok: true, files: doneFiles, latest: d.latest_video || ''});
+          const doneFiles = newBatchFiles.length > 0
+            ? newBatchFiles
+            : (hasNewFile && d.latest_video
+                ? [d.latest_video]
+                : (allDone.length
+                    ? [allDone[allDone.length - 1]]
+                    : (d.latest_video ? [d.latest_video] : [])));
+          resolve({ok: true, files: doneFiles, latest: (doneFiles[doneFiles.length - 1] || d.latest_video || '')});
         }
       } catch (e) {
       } finally {
@@ -10787,7 +11064,10 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
   }
   const multiMode = ((multiSelEl || {}).value || 'combine');
   const resChoice = ((document.getElementById('fusionResSelect') || {}).value || 'auto');
-  const batchCnt = 1;
+  const batchCnt = Math.max(1, Math.min(4, parseInt(selectedBatchCount, 10) || 1));
+  const randSeedChk = document.getElementById('videoRandSeed');
+  const fusionRandSeed = randSeedChk ? Boolean(randSeedChk.checked) : true;
+  const fusionSeedVal = fusionRandSeed ? -1 : (parseInt(((document.getElementById('videoSeed') || {}).value || '42'), 10) || 42);
 
   // 构建任务队列：
   // - 若选了“多图合并为1张 (combine)”或包含姿势槽位 -> 必须把所有目标图合并为 1 个任务 (绝不连跑第 2 张替换第 1 张！)
@@ -10806,15 +11086,16 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
   }
   fusionBatchRunning = true;
   fusionBatchCancelled = false;
-  // 保留之前已生成的成片在画廊中（新生成的排在最前），绝不清空替换掉之前生成好的正确图片！
-  renderFusionBatchGallery();
+  let runCompletedCount = 0;
 
   if (btn) {
     btn.disabled = true;
     btn.blur();
-    btn.innerText = `⏳ 正在合成 (${jobTargetLists.length === 1 ? '多图合1' : '共 ' + jobTargetLists.length + ' 张'})...`;
+    btn.innerText = batchCnt > 1
+      ? `⏳ 正在连抽 ${batchCnt} 张...`
+      : `⏳ 正在合成 (${jobTargetLists.length === 1 ? '多图合1' : '共 ' + jobTargetLists.length + ' 张'})...`;
   }
-  setVideoBtnRunningState(true, '🛑 正在合成锁脸换装大片... (点击停止)');
+  setVideoBtnRunningState(true, batchCnt > 1 ? `🛑 连抽 ${batchCnt} 张中 (点击停止)` : '🛑 合成换装中 (点击停止)');
   if (stopBtn) stopBtn.style.display = 'inline-block';
   if (fWrap) fWrap.style.display = 'block';
   if (fBar) fBar.style.width = '8%';
@@ -10855,19 +11136,16 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
           });
           const db = await rb.json();
           if (db && db.ok && db.filename) {
-            fusionBatchCompletedFiles.push(db.filename);
+            runCompletedCount += 1;
             const overallPct = Math.round(((i + 1) / jobTargetLists.length) * 100);
             if (fBar) fBar.style.width = `${overallPct}%`;
-            renderFusionBatchGallery();
             await loadLocalVideoHistory(true);
             continue;
           }
         } catch (eBio) {}
       }
 
-      const refForAspect = (currentFusionSubMode === 'scenefuse' && fusionSlotsB64[2])
-        ? fusionSlotsB64[2]
-        : (targetsForJob[0] || fusionSlotsB64[0]);
+      const refForAspect = fusionSlotsB64[2] || fusionTargetList[1] || targetsForJob[0] || fusionFaceOrigB64 || fusionSlotsB64[0];
       const actualRes = (resChoice === 'auto')
         ? await detectImageAspectRes(refForAspect)
         : resChoice;
@@ -10880,13 +11158,14 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
         mode: 'image',
         prompt: promptForJob,
         resolution: actualRes,
-        width: parseInt(wStr, 10) || 1152,
-        height: parseInt(hStr, 10) || 2048,
+        width: parseInt(wStr, 10) || 3552,
+        height: parseInt(hStr, 10) || 4736,
         steps: 6,
-        seed: -1,
-        randomize_seed: true,
+        seed: fusionSeedVal,
+        randomize_seed: fusionRandSeed,
         batch_count: batchCnt,
         ref_images_b64: refsPayload,
+        pose_first_fusion: Boolean(built.poseFirst),
         edit_outfit: '',
         edit_scene: '',
         clean_matte: true,
@@ -10894,7 +11173,9 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
       };
 
       if (stEl) {
-        stEl.innerText = `⏳ [第 ${i + 1} / ${jobTargetLists.length} 张] 已提交至 MiniMax-H3-Image (${actualRes})，正在合成...`;
+        stEl.innerText = batchCnt > 1
+          ? `⏳ [连抽 ${batchCnt} 张 · ${actualRes}] 已提交至 MiniMax-H3-Image（1次编码 + ${batchCnt}次随机种子采样），正在合成...`
+          : `⏳ [第 ${i + 1} / ${jobTargetLists.length} 张] 已提交至 MiniMax-H3-Image (${actualRes})，正在合成...`;
         stEl.style.color = '#fbbf24';
       }
 
@@ -10938,7 +11219,7 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
           waitRes = await waitForSingleFusionJobCompletion(i + 1, jobTargetLists.length, prevLatest);
         }
       }
-      if (waitRes.cancelled) break;
+      if (waitRes.cancelled && !(Array.isArray(waitRes.files) && waitRes.files.length > 0)) break;
       if (!waitRes.ok) {
         if (stEl) {
           stEl.innerText = `❌ 第 ${i + 1} 张合成出错: ` + (waitRes.error || '未知错误');
@@ -10950,7 +11231,9 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
       if (Array.isArray(waitRes.files) && waitRes.files.length > 0) {
         // 二阶 ArcFace 512维生物特征五官锁定 + GFPGANv1.4 精修，确保云端重绘后的脸 99.9% 像本人且无贴纸假脸感
         if (stEl) {
-          stEl.innerText = `🧬 [第 ${i + 1} / ${jobTargetLists.length} 张] 正在执行二阶 ArcFace 512维生物特征五官锁定与环境光融合...`;
+          stEl.innerText = waitRes.files.length > 1
+            ? `🧬 [共 ${waitRes.files.length} 张连抽] 正在逐张执行二阶 ArcFace 512维生物特征五官锁定与环境光融合...`
+            : `🧬 [第 ${i + 1} / ${jobTargetLists.length} 张] 正在执行二阶 ArcFace 512维生物特征五官锁定与环境光融合...`;
         }
         try {
           await fetch('/api/biometric_refine_file', {
@@ -10963,26 +11246,30 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
           });
         } catch (eRef) {}
         waitRes.files.forEach(fn => {
-          if (fn) {
-            fusionBatchCompletedFiles = [fn, ...fusionBatchCompletedFiles.filter(x => x !== fn)].slice(0, 12);
-          }
+          if (fn) runCompletedCount += 1;
         });
       }
-      renderFusionBatchGallery();
       await loadLocalVideoHistory(true);
+      if (waitRes.cancelled) break;
     }
 
-    if (!fusionBatchCancelled && fusionBatchCompletedFiles.length > 0) {
+    if (!fusionBatchCancelled && runCompletedCount > 0) {
       if (fBar) fBar.style.width = '100%';
       const tBar = document.getElementById('taskProgressBar');
       const tLabel = document.getElementById('taskProgressLabel');
       const tSpeed = document.getElementById('taskProgressSpeed');
+      const vSt = document.getElementById('videoGenStatus');
       if (tBar) { tBar.className = 'progress-fill green'; tBar.style.width = '100%'; }
-      if (tLabel) tLabel.innerText = `✅ 角色合成完成 (共生成 ${fusionBatchCompletedFiles.length} 张)：100%`;
+      if (tLabel) tLabel.innerText = `✅ 角色合成完成 (本次 ${runCompletedCount} 张)：100%`;
       if (tSpeed) tSpeed.innerText = '总进度 100%';
+      const doneMsg = `✅ 本次合成完成（共 ${runCompletedCount} 张），已自动载入下方「生成结果预览」与「本地历史」！`;
       if (stEl) {
-        stEl.innerText = `✅ 全部合成完成（共生成 ${fusionBatchCompletedFiles.length} 张）！可点击下方画廊任意缩略图预览、设为短剧角色定妆或送入数字人开口说话！`;
+        stEl.innerText = doneMsg;
         stEl.style.color = '#34d399';
+      }
+      if (vSt) {
+        vSt.innerText = doneMsg;
+        vSt.style.color = '#34d399';
       }
     }
   } catch (e) {
@@ -10992,6 +11279,7 @@ async function startFusionStudioGenerate(forceInterruptLlm = false) {
     }
   } finally {
     fusionBatchRunning = false;
+    if (fWrap) fWrap.style.display = 'none';
     if (btn) btn.disabled = false;
     if (stopBtn) stopBtn.style.display = 'none';
     setVideoBtnRunningState(false);
@@ -11148,16 +11436,11 @@ async function startCharacterTurnaroundSheetGenerate() {
           }),
         });
       } catch (eRef) {}
-      waitRes.files.forEach(fn => {
-        if (fn) {
-          fusionBatchCompletedFiles = [fn, ...fusionBatchCompletedFiles.filter(x => x !== fn)].slice(0, 12);
-        }
-      });
-      renderFusionBatchGallery();
       await loadLocalVideoHistory(true);
       if (fBar) fBar.style.width = '100%';
+      if (fWrap) fWrap.style.display = 'none';
       if (stEl) {
-        stEl.innerText = '✅ 角色四视图定妆卡（正面 / 3/4侧 / 90°正侧 / 背面）生成完成！已置顶在下方完成画廊第 1 张！';
+        stEl.innerText = '✅ 角色四视图定妆卡（正面 / 3/4侧 / 90°正侧 / 背面）生成完成！已置顶在下方「生成结果预览」与「本地历史」！';
         stEl.style.color = '#34d399';
       }
     }
@@ -11168,9 +11451,802 @@ async function startCharacterTurnaroundSheetGenerate() {
     }
   } finally {
     fusionBatchRunning = false;
+    if (fWrap) fWrap.style.display = 'none';
     if (btn) { btn.disabled = false; btn.innerText = '📐 四视图定妆卡'; }
     if (mainBtn) mainBtn.disabled = false;
     if (stopBtn) stopBtn.style.display = 'none';
+  }
+}
+
+// ==================== 🤖 四宫格自动批量挂机出图调度引擎 ====================
+const _abState = {
+  running: false,
+  paused: false,
+  stopped: false,
+  totalCombos: 20,
+  perCombo: 1,
+  currentIdx: 0,
+  producedCount: 0,
+  failedCount: 0,
+  consecutiveFails: 0,
+  multiFaces: [],   // [{name, b64}]
+  multiScenes: [],  // [{name, b64}]
+  faceCropCache: new Map(), // key -> {orig, cropped}
+  b64FetchCache: new Map(), // fullRel -> image_b64
+  logs: [],
+};
+
+function _abSleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function _abShuffle(arr) {
+  const out = arr.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = out[i];
+    out[i] = out[j];
+    out[j] = tmp;
+  }
+  return out;
+}
+
+async function _abLoadCatalog(tab) {
+  const t = String(tab || 'costume').toLowerCase();
+  if (typeof _posewearCatalogCache !== 'undefined' && Array.isArray(_posewearCatalogCache[t]) && _posewearCatalogCache[t].length > 0) {
+    return _posewearCatalogCache[t];
+  }
+  try {
+    const r = await fetch(`/api/cc0_portrait_catalog?tab=${encodeURIComponent(t)}`);
+    const d = await r.json();
+    if (d && d.ok && Array.isArray(d.items)) {
+      if (typeof _posewearCatalogCache !== 'undefined') _posewearCatalogCache[t] = d.items;
+      return d.items;
+    }
+  } catch (e) {}
+  return [];
+}
+
+function _abFilterFaces(items, catVal) {
+  const list = Array.isArray(items) ? items : [];
+  if (!catVal || catVal === 'all') return list;
+  if (catVal.startsWith('sec:')) {
+    const want = catVal.slice(4);
+    return list.filter(it => (it.sec || (it.section === 'styling' ? '生活照' : '正脸')) === want);
+  }
+  return list;
+}
+
+function _abFilterOutfits(items, catVal, allowAdult) {
+  const list = Array.isArray(items) ? items : [];
+  const explicitAdult = (catVal === '内衣' || catVal === '性感');
+  return list.filter(it => {
+    if (!allowAdult && !explicitAdult && it.a) return false;
+    if (catVal && catVal !== 'all' && it.cat !== catVal) return false;
+    return true;
+  });
+}
+
+function _abFilterPoses(items, lineVal, allowAdult) {
+  const list = Array.isArray(items) ? items : [];
+  const explicitAdult = (lineVal === '全身·性感' || lineVal === '双人互动');
+  return list.filter(it => {
+    if (!allowAdult && !explicitAdult && it.a) return false;
+    if (lineVal === 'solo_all') {
+      return it.line !== '双人互动';
+    }
+    if (lineVal && lineVal !== 'all') {
+      return it.line === lineVal;
+    }
+    return true;
+  });
+}
+
+function _abPickPoseAngle(item, anglePref) {
+  const angles = (item && Array.isArray(item.angles) && item.angles.length) ? item.angles : null;
+  if (!angles) {
+    return {
+      full: (item && (item.o || item.full || item.i)) || '',
+      zh: (item && (item.zh || item.ti || item.id)) || '',
+      en: (item && item.en) || '',
+    };
+  }
+  let chosen = angles[0];
+  if (anglePref === 'front') {
+    chosen = angles.find(a => String(a.zh || '').includes('正面')) || angles[0];
+  } else if (anglePref === 'front_side') {
+    const nonBack = angles.filter(a => !/背面|back/i.test(`${a.zh || ''} ${a.en || ''}`));
+    const pool = nonBack.length ? nonBack : angles;
+    chosen = pool[Math.floor(Math.random() * pool.length)];
+  } else {
+    chosen = angles[Math.floor(Math.random() * angles.length)];
+  }
+  return {
+    full: chosen.o || chosen.i || '',
+    zh: `${item.zh || item.ti || ''}，${item.line || ''}，${chosen.zh || ''}视角`,
+    en: `${item.en || ''}, ${item.lineEn || ''}, ${chosen.en || ''}`,
+  };
+}
+
+function _abLog(msg) {
+  const ts = new Date().toTimeString().slice(0, 8);
+  _abState.logs.push(`[${ts}] ${msg}`);
+  if (_abState.logs.length > 80) _abState.logs = _abState.logs.slice(-80);
+  const el = document.getElementById('abModalRunLogWrap');
+  if (el) {
+    el.style.display = 'block';
+    el.textContent = _abState.logs.join('\n');
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+function _abSyncUiStatus(subText = '') {
+  const btnTop = document.getElementById('btnOpenAutoBatchModal');
+  const banner = document.getElementById('autoBatchLiveBanner');
+  const titleEl = document.getElementById('abLiveTitle');
+  const statsEl = document.getElementById('abLiveStats');
+  const subEl = document.getElementById('abLiveSub');
+  const barEl = document.getElementById('abLiveProgressBar');
+  const pauseLive = document.getElementById('abLivePauseBtn');
+  const pauseModal = document.getElementById('abModalPauseBtn');
+  const stopModal = document.getElementById('abModalStopBtn');
+  const startModal = document.getElementById('abModalStartBtn');
+
+  const pct = _abState.totalCombos > 0
+    ? Math.min(100, Math.round((_abState.currentIdx / _abState.totalCombos) * 100))
+    : 0;
+
+  if (_abState.running) {
+    if (banner) banner.style.display = 'flex';
+    const stateTag = _abState.paused ? '⏸️ 自动挂机已暂停' : '🤖 自动批量挂机运行中';
+    if (titleEl) titleEl.innerText = `${stateTag} · 第 ${Math.min(_abState.totalCombos, _abState.currentIdx + 1)} / ${_abState.totalCombos} 组`;
+    if (statsEl) statsEl.innerText = `已产出 ${_abState.producedCount} 张 · 失败 ${_abState.failedCount}`;
+    if (subEl && subText) subEl.innerText = subText;
+    if (barEl) barEl.style.width = `${Math.max(4, pct)}%`;
+    const pTxt = _abState.paused ? '▶️ 继续' : '⏸️ 暂停';
+    if (pauseLive) pauseLive.innerText = pTxt;
+    if (pauseModal) { pauseModal.style.display = 'inline-flex'; pauseModal.innerText = pTxt; }
+    if (stopModal) stopModal.style.display = 'inline-flex';
+    if (startModal) startModal.style.display = 'none';
+    if (btnTop) {
+      btnTop.innerText = _abState.paused
+        ? `⏸️ 已暂停 ${_abState.currentIdx}/${_abState.totalCombos}`
+        : `🤖 挂机中 ${Math.min(_abState.totalCombos, _abState.currentIdx + 1)}/${_abState.totalCombos}`;
+      btnTop.style.borderColor = _abState.paused ? '#f59e0b' : '#10b981';
+    }
+  } else {
+    if (banner) banner.style.display = 'none';
+    if (pauseModal) pauseModal.style.display = 'none';
+    if (stopModal) stopModal.style.display = 'none';
+    if (startModal) startModal.style.display = 'inline-flex';
+    if (btnTop) {
+      btnTop.innerText = '🤖 自动挂机';
+      btnTop.style.borderColor = '#10b981';
+    }
+  }
+}
+
+function openAutoBatchModal() {
+  const m = document.getElementById('autoBatchModal');
+  if (!m) return;
+  const adultChk = document.getElementById('abAllowAdult');
+  if (adultChk && !_abState.running && !adultChk.dataset.inited) {
+    try {
+      adultChk.checked = (localStorage.getItem('easycolab_posewear_adult') === '1');
+    } catch (e) {}
+    adultChk.dataset.inited = '1';
+  }
+  m.style.display = 'flex';
+  _abSyncUiStatus();
+  onAutoBatchConfigChange();
+}
+
+function closeAutoBatchModal() {
+  const m = document.getElementById('autoBatchModal');
+  if (m) m.style.display = 'none';
+}
+
+function setAutoBatchTotalCount(n) {
+  const inp = document.getElementById('abTotalCount');
+  if (inp) inp.value = String(n);
+  onAutoBatchConfigChange();
+}
+
+function _abRenderMultiThumbs(kind) {
+  const list = kind === 'face' ? _abState.multiFaces : _abState.multiScenes;
+  const cntEl = document.getElementById(kind === 'face' ? 'abFaceMultiCount' : 'abSceneMultiCount');
+  const boxEl = document.getElementById(kind === 'face' ? 'abFaceMultiThumbs' : 'abSceneMultiThumbs');
+  if (cntEl) cntEl.innerText = `已选 ${list.length} 张`;
+  if (boxEl) {
+    boxEl.innerHTML = list.map((it, idx) => (
+      `<img src="${it.b64}" title="${escapeHtmlAttr(it.name || ('#' + (idx + 1)))}" style="width:40px;height:40px;object-fit:cover;border-radius:5px;border:1px solid #475569;background:#020617;">`
+    )).join('');
+  }
+}
+
+function onAutoBatchMultiFiles(kind, inputEl) {
+  const files = Array.from((inputEl && inputEl.files) || []).filter(f => String(f.type || '').startsWith('image/'));
+  if (inputEl) inputEl.value = '';
+  if (!files.length) return;
+  const target = kind === 'face' ? _abState.multiFaces : _abState.multiScenes;
+  let pending = files.length;
+  files.forEach(f => {
+    const reader = new FileReader();
+    reader.onload = ev => {
+      if (ev && ev.target && ev.target.result) {
+        target.push({name: f.name, b64: String(ev.target.result)});
+      }
+      pending -= 1;
+      if (pending <= 0) {
+        _abRenderMultiThumbs(kind);
+        onAutoBatchConfigChange();
+      }
+    };
+    reader.readAsDataURL(f);
+  });
+}
+
+function clearAutoBatchMultiFiles(kind) {
+  if (kind === 'face') _abState.multiFaces = [];
+  else _abState.multiScenes = [];
+  _abRenderMultiThumbs(kind);
+  onAutoBatchConfigChange();
+}
+
+async function onAutoBatchConfigChange() {
+  const faceMode = ((document.getElementById('abFaceMode') || {}).value) || 'current';
+  const outfitMode = ((document.getElementById('abOutfitMode') || {}).value) || 'catalog_random';
+  const outfitCat = ((document.getElementById('abOutfitCat') || {}).value) || 'all';
+  const poseMode = ((document.getElementById('abPoseMode') || {}).value) || 'catalog_random';
+  const poseLine = ((document.getElementById('abPoseLine') || {}).value) || 'solo_all';
+  const sceneMode = ((document.getElementById('abSceneMode') || {}).value) || 'current';
+  const allowAdult = Boolean((document.getElementById('abAllowAdult') || {}).checked);
+  const totalCombos = Math.max(1, Math.min(500, parseInt(((document.getElementById('abTotalCount') || {}).value) || '20', 10) || 20));
+  const perCombo = Math.max(1, Math.min(4, parseInt(((document.getElementById('abBatchPerCombo') || {}).value) || '1', 10) || 1));
+
+  const fmBox = document.getElementById('abFaceMultiBox');
+  const fcBox = document.getElementById('abFaceCatalogBox');
+  if (fmBox) fmBox.style.display = faceMode === 'multi_upload' ? 'flex' : 'none';
+  if (fcBox) fcBox.style.display = faceMode === 'catalog_random' ? 'block' : 'none';
+
+  const ofBox = document.getElementById('abOutfitFilterBox');
+  if (ofBox) ofBox.style.display = (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') ? 'flex' : 'none';
+
+  const pfBox = document.getElementById('abPoseFilterBox');
+  if (pfBox) pfBox.style.display = (poseMode === 'catalog_random' || poseMode === 'catalog_seq') ? 'grid' : 'none';
+
+  const smBox = document.getElementById('abSceneMultiBox');
+  if (smBox) smBox.style.display = sceneMode === 'multi_upload' ? 'flex' : 'none';
+
+  const fTag = document.getElementById('abFaceStatusTag');
+  if (fTag) {
+    if (faceMode === 'current') {
+      fTag.innerText = fusionSlotsB64[0] ? '✅ 已载入当前 ① 槽人脸' : '⚠️ 当前 ① 槽未上传人脸';
+      fTag.style.color = fusionSlotsB64[0] ? '#6ee7b7' : '#fbbf24';
+    } else if (faceMode === 'multi_upload') {
+      fTag.innerText = `📂 已选 ${_abState.multiFaces.length} 张轮换`;
+      fTag.style.color = _abState.multiFaces.length ? '#6ee7b7' : '#fbbf24';
+    } else {
+      fTag.innerText = '🎲 随机抽取 CC0 脸库';
+      fTag.style.color = '#c4b5fd';
+    }
+  }
+
+  const sTag = document.getElementById('abSceneStatusTag');
+  if (sTag) {
+    if (sceneMode === 'current') {
+      sTag.innerText = fusionSlotsB64[2] ? '✅ 已锁定当前 ④ 槽场景' : '⚪ 当前无场景（纯净棚拍）';
+      sTag.style.color = fusionSlotsB64[2] ? '#6ee7b7' : '#94a3b8';
+    } else if (sceneMode === 'multi_upload') {
+      sTag.innerText = `📂 已选 ${_abState.multiScenes.length} 张场景轮换`;
+      sTag.style.color = _abState.multiScenes.length ? '#6ee7b7' : '#fbbf24';
+    } else {
+      sTag.innerText = '🚫 纯净棚拍背景';
+      sTag.style.color = '#94a3b8';
+    }
+  }
+
+  document.querySelectorAll('.ab-cnt-pill').forEach(b => {
+    const n = parseInt(b.innerText, 10);
+    const act = (n === totalCombos);
+    b.style.borderColor = act ? '#10b981' : '#334155';
+    b.style.background = act ? 'rgba(16,185,129,0.22)' : '#020617';
+    b.style.color = act ? '#6ee7b7' : '#cbd5e1';
+  });
+
+  const totalImgs = totalCombos * perCombo;
+  const estSec = totalCombos * (12 + perCombo * 17);
+  const estMin = Math.max(1, Math.round(estSec / 60));
+  const sumEl = document.getElementById('abSummaryLine');
+  if (sumEl) {
+    sumEl.innerHTML = `📊 预计共运行 <b>${totalCombos} 组</b> × 每组 <b>${perCombo} 张</b> = <b style="color:#6ee7b7;">${totalImgs} 张 4K 原图</b>（约 ${estMin} 分钟 · 全程自动存本机并按月归档 Google Drive，支持随时暂停/继续，绝不擅自关闭 GPU）。`;
+  }
+
+  // 异步刷新服装库与姿势库可用候选数量
+  const oCntEl = document.getElementById('abOutfitPoolCount');
+  if (oCntEl) {
+    if (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') {
+      const tab = outfitMode === 'anime_random' ? 'anime' : 'costume';
+      const items = await _abLoadCatalog(tab);
+      const pool = _abFilterOutfits(items, outfitCat, allowAdult);
+      oCntEl.innerText = `可用 ${pool.length} 套`;
+      oCntEl.style.color = pool.length ? '#f9a8d4' : '#ef4444';
+    } else if (outfitMode === 'current') {
+      oCntEl.innerText = fusionTargetList[0] ? '✅ 已锁当前服饰' : '⚠️ 当前未传服饰';
+      oCntEl.style.color = fusionTargetList[0] ? '#6ee7b7' : '#fbbf24';
+    } else {
+      oCntEl.innerText = '留空';
+      oCntEl.style.color = '#94a3b8';
+    }
+  }
+  const pCntEl = document.getElementById('abPosePoolCount');
+  if (pCntEl) {
+    if (poseMode === 'catalog_random' || poseMode === 'catalog_seq') {
+      const items = await _abLoadCatalog('pose');
+      const pool = _abFilterPoses(items, poseLine, allowAdult);
+      pCntEl.innerText = `可用 ${pool.length} 组`;
+      pCntEl.style.color = pool.length ? '#7dd3fc' : '#ef4444';
+    } else if (poseMode === 'current') {
+      pCntEl.innerText = fusionTargetList[1] ? '✅ 已锁当前姿势' : '⚠️ 当前未传姿势';
+      pCntEl.style.color = fusionTargetList[1] ? '#6ee7b7' : '#fbbf24';
+    } else {
+      pCntEl.innerText = '留空';
+      pCntEl.style.color = '#94a3b8';
+    }
+  }
+}
+
+async function _abFetchPosewearB64(targetTag, itemId, fullRel, zh, en) {
+  if (!fullRel) return '';
+  if (_abState.b64FetchCache.has(fullRel)) {
+    return _abState.b64FetchCache.get(fullRel);
+  }
+  const r = await fetch('/api/cc0_portrait_select', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      target: targetTag,
+      id: itemId || '',
+      full: fullRel,
+      desc_zh: zh || '',
+      desc_en: en || '',
+    }),
+  });
+  const d = await r.json();
+  if (d && d.ok && d.image_b64) {
+    if (_abState.b64FetchCache.size >= 60) {
+      const firstK = _abState.b64FetchCache.keys().next().value;
+      _abState.b64FetchCache.delete(firstK);
+    }
+    _abState.b64FetchCache.set(fullRel, d.image_b64);
+    return d.image_b64;
+  }
+  return '';
+}
+
+async function _abApplyFaceWithCache(rawFaceB64) {
+  if (!rawFaceB64) return;
+  const key = rawFaceB64.slice(0, 96) + ':' + rawFaceB64.length;
+  const cached = _abState.faceCropCache.get(key);
+  if (cached) {
+    fusionFaceOrigB64 = cached.orig;
+    fusionFaceCroppedB64 = cached.cropped;
+    fusionFaceUseCrop = Boolean(cached.cropped);
+    setFusionSlotB64(0, cached.cropped || cached.orig);
+    return;
+  }
+  await autoDetectAndFocusFaceSlot0(rawFaceB64);
+  if (_abState.faceCropCache.size >= 30) {
+    const fk = _abState.faceCropCache.keys().next().value;
+    _abState.faceCropCache.delete(fk);
+  }
+  _abState.faceCropCache.set(key, {orig: fusionFaceOrigB64 || rawFaceB64, cropped: fusionFaceCroppedB64 || ''});
+}
+
+function togglePauseAutoBatch() {
+  if (!_abState.running) return;
+  _abState.paused = !_abState.paused;
+  if (_abState.paused) {
+    _abLog('⏸️ 已请求暂停（当前正在采样的一组跑完后将暂停，随时可点「继续」从下一组无缝续跑）');
+    showGlobalCopyToast('⏸️ 已暂停自动挂机（当前出图完成后停住，随时可继续）');
+  } else {
+    _abState.consecutiveFails = 0;
+    _abLog('▶️ 已恢复自动批量挂机');
+    showGlobalCopyToast('▶️ 已恢复自动批量挂机！');
+  }
+  _abSyncUiStatus();
+}
+
+async function stopAutoBatchStudio() {
+  if (!_abState.running) return;
+  _abState.stopped = true;
+  _abState.paused = false;
+  fusionBatchCancelled = true;
+  _abLog('🛑 正在安全停止自动批量挂机...');
+  await stopActiveVideoTask('video');
+  _abSyncUiStatus('🛑 正在收尾停止...');
+}
+
+async function startAutoBatchStudio() {
+  if (_abState.running || fusionBatchRunning) {
+    alert('当前已有生成或挂机任务正在运行，请等待完成或先点击停止！');
+    return;
+  }
+  const faceMode = ((document.getElementById('abFaceMode') || {}).value) || 'current';
+  const faceCat = ((document.getElementById('abFaceCatalogCat') || {}).value) || 'sec:正脸';
+  const outfitMode = ((document.getElementById('abOutfitMode') || {}).value) || 'catalog_random';
+  const outfitCat = ((document.getElementById('abOutfitCat') || {}).value) || 'all';
+  const poseMode = ((document.getElementById('abPoseMode') || {}).value) || 'catalog_random';
+  const poseLine = ((document.getElementById('abPoseLine') || {}).value) || 'solo_all';
+  const poseAngle = ((document.getElementById('abPoseAngle') || {}).value) || 'front';
+  const sceneMode = ((document.getElementById('abSceneMode') || {}).value) || 'current';
+  const allowAdult = Boolean((document.getElementById('abAllowAdult') || {}).checked);
+  const totalCombos = Math.max(1, Math.min(500, parseInt(((document.getElementById('abTotalCount') || {}).value) || '20', 10) || 20));
+  const perCombo = Math.max(1, Math.min(4, parseInt(((document.getElementById('abBatchPerCombo') || {}).value) || '1', 10) || 1));
+  const extraUserPrompt = (((document.getElementById('abExtraPrompt') || {}).value) || '').trim();
+
+  // 启动前校验
+  if (faceMode === 'current' && !fusionSlotsB64[0]) {
+    alert('请先在【① 人脸照片】槽上传/选一张人脸，或在弹窗内改为「上传多张人脸 / CC0 脸库随机」！');
+    return;
+  }
+  if (faceMode === 'multi_upload' && _abState.multiFaces.length === 0) {
+    alert('您选择了「上传多张本地人脸轮换」，请先点击「➕ 批量选多张人脸...」选择至少 1 张人脸图！');
+    return;
+  }
+  if (sceneMode === 'multi_upload' && _abState.multiScenes.length === 0) {
+    alert('您选择了「上传多张本地场景图轮换」，请先点击「➕ 批量选多张场景图...」选择至少 1 张场景图！');
+    return;
+  }
+  if (outfitMode === 'current' && !fusionTargetList[0]) {
+    alert('您选择了「固定当前 ② 槽服饰」，但当前 ② 槽为空，请先上传服饰或改为从服装库随机抽取！');
+    return;
+  }
+  if (poseMode === 'current' && !fusionTargetList[1]) {
+    alert('您选择了「固定当前 ③ 槽姿势」，但当前 ③ 槽为空，请先上传姿势或改为从姿势库随机抽取！');
+    return;
+  }
+
+  // 构建各维度素材队列
+  let facePool = [];
+  if (faceMode === 'catalog_random') {
+    facePool = _abShuffle(_abFilterFaces(await _abLoadCatalog('portrait'), faceCat));
+    if (!facePool.length) { alert('CC0 脸库未加载到可用素材，请稍后重试！'); return; }
+  }
+  let outfitPool = [];
+  if (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') {
+    const rawO = await _abLoadCatalog(outfitMode === 'anime_random' ? 'anime' : 'costume');
+    const filtO = _abFilterOutfits(rawO, outfitCat, allowAdult);
+    outfitPool = (outfitMode === 'catalog_seq') ? filtO : _abShuffle(filtO);
+    if (!outfitPool.length) { alert('当前筛选条件下的服装库素材池为空，请放宽分类或开启「含18+」！'); return; }
+  }
+  let posePool = [];
+  if (poseMode === 'catalog_random' || poseMode === 'catalog_seq') {
+    const rawP = await _abLoadCatalog('pose');
+    const filtP = _abFilterPoses(rawP, poseLine, allowAdult);
+    posePool = (poseMode === 'catalog_seq') ? filtP : _abShuffle(filtP);
+    if (!posePool.length) { alert('当前筛选条件下的姿势库素材池为空，请放宽姿势分类或开启「含18+」！'); return; }
+  }
+
+  // 保存用户当前固定的槽位快照
+  const fixedFaceB64 = fusionFaceOrigB64 || fusionSlotsB64[0] || '';
+  const fixedOutfitB64 = fusionTargetList[0] || '';
+  const fixedOutfitDesc = window._lastPosewearOutfitDesc || '';
+  const fixedOutfitZh = window._lastPosewearOutfitZh || '';
+  const fixedPoseB64 = fusionTargetList[1] || '';
+  const fixedPoseDesc = window._lastPosewearPoseDesc || '';
+  const fixedPoseZh = window._lastPosewearPoseZh || '';
+  const fixedSceneB64 = fusionSlotsB64[2] || '';
+
+  _abState.running = true;
+  _abState.paused = false;
+  _abState.stopped = false;
+  _abState.totalCombos = totalCombos;
+  _abState.perCombo = perCombo;
+  _abState.currentIdx = 0;
+  _abState.producedCount = 0;
+  _abState.failedCount = 0;
+  _abState.consecutiveFails = 0;
+  _abState.logs = [];
+
+  if (videoPollTimer) { clearInterval(videoPollTimer); videoPollTimer = null; }
+  fusionBatchRunning = true;
+  fusionBatchCancelled = false;
+
+  closeAutoBatchModal();
+  const fWrap = document.getElementById('fusionProgressWrap');
+  const fBar = document.getElementById('fusionProgressBar');
+  const stEl = document.getElementById('fusionStudioStatusText');
+  if (fWrap) fWrap.style.display = 'block';
+  if (fBar) fBar.style.width = '5%';
+  _abLog(`🚀 启动自动批量挂机：共 ${totalCombos} 组 × ${perCombo} 张/组 = 计划产出 ${totalCombos * perCombo} 张 4K 大图`);
+  _abSyncUiStatus('正在准备第 1 组四宫格素材...');
+  setVideoBtnRunningState(true, `🤖 自动挂机 1/${totalCombos} (点此停止)`);
+
+  let prevLatest = '';
+  try {
+    const r0 = await fetch('/api/video_status');
+    const d0 = await r0.json();
+    prevLatest = d0.latest_video || '';
+  } catch (e) {}
+
+  try {
+    for (let idx = 0; idx < totalCombos; idx++) {
+      _abState.currentIdx = idx;
+      while (_abState.paused && !_abState.stopped) {
+        _abSyncUiStatus(`⏸️ 已暂停于第 ${idx + 1} / ${totalCombos} 组，点击「▶️ 继续」无缝续跑`);
+        await _abSleep(450);
+      }
+      if (_abState.stopped) break;
+
+      const roundNo = idx + 1;
+      setVideoBtnRunningState(true, `🤖 自动挂机 ${roundNo}/${totalCombos} (点此停止)`);
+      let roundLabelParts = [];
+
+      // 1) 应用 ① 人脸
+      let faceSrcForBio = fixedFaceB64;
+      if (faceMode === 'current') {
+        if (fixedFaceB64 && !fusionFaceCroppedB64) {
+          await _abApplyFaceWithCache(fixedFaceB64);
+        }
+        faceSrcForBio = fusionFaceOrigB64 || fusionSlotsB64[0] || fixedFaceB64;
+      } else if (faceMode === 'multi_upload') {
+        const mf = _abState.multiFaces[idx % _abState.multiFaces.length];
+        await _abApplyFaceWithCache(mf.b64);
+        faceSrcForBio = fusionFaceOrigB64 || mf.b64;
+        roundLabelParts.push(`脸:${mf.name || ('#' + ((idx % _abState.multiFaces.length) + 1))}`);
+      } else if (faceMode === 'catalog_random') {
+        const fItem = facePool[idx % facePool.length];
+        const fFull = fItem.o || fItem.full || fItem.i || '';
+        const fB64 = await _abFetchPosewearB64('FUSION_SLOT_0', fItem.id, fFull, fItem.zh || '', fItem.en || '');
+        if (!fB64) {
+          _abState.failedCount += 1;
+          _abState.consecutiveFails += 1;
+          _abLog(`⚠️ 第 ${roundNo} 组拉取人脸素材失败，自动跳过`);
+          continue;
+        }
+        await _abApplyFaceWithCache(fB64);
+        faceSrcForBio = fusionFaceOrigB64 || fB64;
+        roundLabelParts.push(`脸:${fItem.id}`);
+      }
+      if (_abState.stopped) break;
+
+      // 2) 应用 ② 服饰
+      let curOutfitB64 = '';
+      let curOutfitZh = '';
+      let curOutfitDesc = '';
+      if (outfitMode === 'current') {
+        curOutfitB64 = fixedOutfitB64;
+        curOutfitZh = fixedOutfitZh;
+        curOutfitDesc = fixedOutfitDesc;
+      } else if (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') {
+        if (outfitMode !== 'catalog_seq' && idx > 0 && idx % outfitPool.length === 0) {
+          outfitPool = _abShuffle(outfitPool);
+        }
+        const oItem = outfitPool[idx % outfitPool.length];
+        const oFull = oItem.o || oItem.full || oItem.i || '';
+        const oZh = oItem.zh || oItem.ti || oItem.id || '';
+        const oEn = oItem.en || '';
+        _abSyncUiStatus(`第 ${roundNo}/${totalCombos} 组：正在载入服饰「${oZh.slice(0, 22)}」...`);
+        curOutfitB64 = await _abFetchPosewearB64('FUSION_OUTFIT', oItem.id, oFull, oZh, oEn);
+        if (!curOutfitB64) {
+          _abState.failedCount += 1;
+          _abState.consecutiveFails += 1;
+          _abLog(`⚠️ 第 ${roundNo} 组拉取服饰素材失败 (${oItem.id})，自动跳过`);
+          continue;
+        }
+        curOutfitZh = oZh;
+        curOutfitDesc = oEn ? `${oEn} / ${oZh}` : oZh;
+        roundLabelParts.push(`衣:${oZh.slice(0, 14)}`);
+      }
+      if (_abState.stopped) break;
+
+      // 3) 应用 ③ 姿势
+      let curPoseB64 = '';
+      let curPoseZh = '';
+      let curPoseDesc = '';
+      if (poseMode === 'current') {
+        curPoseB64 = fixedPoseB64;
+        curPoseZh = fixedPoseZh;
+        curPoseDesc = fixedPoseDesc;
+      } else if (poseMode === 'catalog_random' || poseMode === 'catalog_seq') {
+        if (poseMode !== 'catalog_seq' && idx > 0 && idx % posePool.length === 0) {
+          posePool = _abShuffle(posePool);
+        }
+        const pItem = posePool[idx % posePool.length];
+        const picked = _abPickPoseAngle(pItem, poseAngle);
+        _abSyncUiStatus(`第 ${roundNo}/${totalCombos} 组：正在载入姿势「${picked.zh.slice(0, 22)}」...`);
+        curPoseB64 = await _abFetchPosewearB64('FUSION_POSE', pItem.id, picked.full, picked.zh, picked.en);
+        if (!curPoseB64) {
+          _abState.failedCount += 1;
+          _abState.consecutiveFails += 1;
+          _abLog(`⚠️ 第 ${roundNo} 组拉取姿势素材失败 (${pItem.id})，自动跳过`);
+          continue;
+        }
+        curPoseZh = picked.zh;
+        curPoseDesc = picked.en ? `${picked.en} / ${picked.zh}` : picked.zh;
+        roundLabelParts.push(`姿:${picked.zh.slice(0, 14)}`);
+      }
+      if (_abState.stopped) break;
+
+      // 4) 应用 ④ 场景
+      let curSceneB64 = '';
+      if (sceneMode === 'current') {
+        curSceneB64 = fixedSceneB64;
+      } else if (sceneMode === 'multi_upload') {
+        const ms = _abState.multiScenes[idx % _abState.multiScenes.length];
+        curSceneB64 = ms.b64;
+        roundLabelParts.push(`景:${ms.name || ('#' + ((idx % _abState.multiScenes.length) + 1))}`);
+      }
+
+      // 同步刷新四宫格 UI 与提示词状态（让用户可实时围观每组素材切换！）
+      while (fusionTargetList.length < 2) fusionTargetList.push('');
+      while (fusionTargetSlotKinds.length < 2) fusionTargetSlotKinds.push('');
+      fusionTargetList[0] = curOutfitB64;
+      fusionTargetSlotKinds[0] = curOutfitB64 ? 'costume' : '';
+      fusionTargetList[1] = curPoseB64;
+      fusionTargetSlotKinds[1] = curPoseB64 ? 'pose' : '';
+      window._lastPosewearOutfitDesc = curOutfitDesc;
+      window._lastPosewearOutfitZh = curOutfitZh;
+      window._lastPosewearPoseDesc = curPoseDesc;
+      window._lastPosewearPoseZh = curPoseZh;
+      if (typeof _resetFusionPoseGuideUi === 'function' && poseMode !== 'current') _resetFusionPoseGuideUi();
+      if (fusionSlotsB64[2] !== curSceneB64) {
+        const prevRest = _restoringUiState;
+        _restoringUiState = true;
+        try { setFusionSlotB64(2, curSceneB64); } finally { _restoringUiState = prevRest; }
+      }
+      renderFusionTargetCards();
+      if (typeof syncH3AutoResOptionLabel === 'function') await syncH3AutoResOptionLabel(false);
+
+      const promptParts = [];
+      if (curOutfitZh) promptParts.push(`【服饰】${curOutfitZh}`);
+      if (curPoseZh) promptParts.push(`【姿势】${curPoseZh}`);
+      if (extraUserPrompt) promptParts.push(extraUserPrompt);
+      const combinedUiPrompt = promptParts.join('  ＋  ');
+      const fpInp = document.getElementById('fusionPropsActionInput');
+      const vpEl = document.getElementById('videoPrompt');
+      if (fpInp) fpInp.value = combinedUiPrompt;
+      if (vpEl) vpEl.value = combinedUiPrompt;
+
+      const targetsForRound = [curOutfitB64, curPoseB64].filter(Boolean);
+      const built = buildFusionRefsAndPrompt(targetsForRound);
+      const resChoice = ((document.getElementById('videoRes') || {}).value) || 'auto';
+      const refForAspect = curSceneB64 || curPoseB64 || curOutfitB64 || faceSrcForBio;
+      const actualRes = (resChoice === 'auto')
+        ? await detectImageAspectRes(refForAspect)
+        : resChoice;
+      const [wStr, hStr] = actualRes.split('x');
+
+      const roundDesc = roundLabelParts.length ? roundLabelParts.join(' · ') : `第 ${roundNo} 组`;
+      _abSyncUiStatus(`正在生成第 ${roundNo}/${totalCombos} 组 (${actualRes}) · ${roundDesc}`);
+      _abLog(`🎨 [第 ${roundNo}/${totalCombos} 组] ${actualRes} × ${perCombo}张 | ${roundDesc}`);
+
+      const payload = {
+        mode: 'image',
+        prompt: built.prompt,
+        resolution: actualRes,
+        width: parseInt(wStr, 10) || 3552,
+        height: parseInt(hStr, 10) || 4736,
+        steps: 6,
+        seed: -1,
+        randomize_seed: true,
+        batch_count: perCombo,
+        ref_images_b64: built.refs,
+        pose_first_fusion: Boolean(built.poseFirst),
+        edit_outfit: '',
+        edit_scene: '',
+        clean_matte: true,
+        force_interrupt_llm: false,
+      };
+
+      const rSub = await fetch('/api/video_generate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      const dSub = await rSub.json();
+      if (dSub && dSub.llm_busy_shield) {
+        _abState.paused = true;
+        _abLog('🛡️ 后台 LLM 正在推理，已自动暂停挂机等待确认');
+        _abSyncUiStatus('🛡️ 后台 LLM 正在推理，已自动暂停');
+        openLlmBusyShieldModal(dSub, () => { _abState.paused = false; });
+        idx -= 1;
+        continue;
+      }
+      if (!dSub || !dSub.ok) {
+        _abState.failedCount += 1;
+        _abState.consecutiveFails += 1;
+        _abLog(`❌ 第 ${roundNo} 组启动失败: ${(dSub && dSub.error) || '未知错误'}`);
+        if (_abState.consecutiveFails >= 5) {
+          _abState.paused = true;
+          _abLog('⚠️ 连续失败 5 次，已自动暂停挂机，请检查 Colab 实例状态后点击「▶️ 继续」');
+          showGlobalCopyToast('⚠️ 连续失败 5 次，自动挂机已暂停');
+          idx -= 1;
+          continue;
+        }
+        await _abSleep(2500);
+        continue;
+      }
+
+      let waitRes = await waitForSingleFusionJobCompletion(roundNo, totalCombos, prevLatest);
+      if (waitRes.need_resubmit && !_abState.stopped) {
+        const rRetry = await fetch('/api/video_generate', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        const dRetry = await rRetry.json();
+        if (dRetry && dRetry.ok) {
+          waitRes = await waitForSingleFusionJobCompletion(roundNo, totalCombos, prevLatest);
+        }
+      }
+      if (waitRes.latest) prevLatest = waitRes.latest;
+
+      if (Array.isArray(waitRes.files) && waitRes.files.length > 0) {
+        try {
+          await fetch('/api/biometric_refine_file', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              face_b64: faceSrcForBio,
+              filenames: waitRes.files,
+            }),
+          });
+        } catch (eRef) {}
+        _abState.producedCount += waitRes.files.length;
+        _abState.consecutiveFails = 0;
+        _abLog(`✅ 第 ${roundNo}/${totalCombos} 组完成 (+${waitRes.files.length} 张，累计已产出 ${_abState.producedCount} 张)`);
+        await loadLocalVideoHistory(true);
+      } else if (!waitRes.cancelled) {
+        _abState.failedCount += 1;
+        _abState.consecutiveFails += 1;
+        _abLog(`❌ 第 ${roundNo} 组生成失败: ${waitRes.error || '未返回成片'}`);
+        if (_abState.consecutiveFails >= 5) {
+          _abState.paused = true;
+          _abLog('⚠️ 连续失败 5 次，已自动暂停挂机');
+          showGlobalCopyToast('⚠️ 连续失败 5 次，自动挂机已暂停');
+          idx -= 1;
+          continue;
+        }
+      }
+
+      if (waitRes.cancelled || _abState.stopped) break;
+      _abState.currentIdx = roundNo;
+      _abSyncUiStatus(`✅ 已完成 ${roundNo}/${totalCombos} 组（累计产出 ${_abState.producedCount} 张），准备下一组...`);
+
+      // 组间轻量冷却 1.2s（响应停止/暂停无延迟）
+      for (let t = 0; t < 6; t++) {
+        if (_abState.stopped) break;
+        await _abSleep(200);
+      }
+    }
+
+    const doneSummary = _abState.stopped
+      ? `🛑 自动挂机已手动停止（共完成 ${_abState.currentIdx}/${totalCombos} 组，累计产出 ${_abState.producedCount} 张 4K 大图）`
+      : `🎉 自动批量挂机全部完成！共跑完 ${_abState.totalCombos} 组，累计产出 ${_abState.producedCount} 张 4K 大图（失败 ${_abState.failedCount}），均已存本机并归档云盘！`;
+    _abLog(doneSummary);
+    if (stEl) {
+      stEl.innerText = doneSummary;
+      stEl.style.color = _abState.stopped ? '#f59e0b' : '#34d399';
+    }
+    const vSt = document.getElementById('videoGenStatus');
+    if (vSt) {
+      vSt.innerText = doneSummary;
+      vSt.style.color = _abState.stopped ? '#f59e0b' : '#34d399';
+    }
+    showGlobalCopyToast(doneSummary);
+  } catch (e) {
+    _abLog(`❌ 挂机调度异常: ${e}`);
+    if (stEl) { stEl.innerText = '❌ 自动挂机异常: ' + e; stEl.style.color = '#ef4444'; }
+  } finally {
+    _abState.running = false;
+    _abState.paused = false;
+    fusionBatchRunning = false;
+    if (fWrap) fWrap.style.display = 'none';
+    setVideoBtnRunningState(false);
+    updateFusionRunBtnLabel();
+    _abSyncUiStatus();
   }
 }
 
@@ -11944,6 +13020,12 @@ function applyFpdPromptToBox(runNow) {
   }
   if (resEl && fpdSelectedRatio && fpdSelectedRatio !== 'keep') {
     resEl.value = fpdSelectedRatio;
+    window._userManualResOverride = false;
+    if (typeof _setAutoResMatchBadge === 'function') _setAutoResMatchBadge('');
+  } else if (typeof autoSyncSpecsFromPrompt === 'function') {
+    window._userManualResOverride = false;
+    window._lastAutoDetectedResKey = '';
+    autoSyncSpecsFromPrompt({ forceResync: true });
   }
   if (modal) modal.style.display = 'none';
   if (runNow && typeof startVideoGenerate === 'function') {
@@ -12022,6 +13104,8 @@ async function runFpdBatchAutoShoot(forceInterruptLlm = false) {
   const resEl = document.getElementById('videoRes');
   if (resEl && fpdSelectedRatio && fpdSelectedRatio !== 'keep') {
     resEl.value = fpdSelectedRatio;
+    window._userManualResOverride = false;
+    if (typeof _setAutoResMatchBadge === 'function') _setAutoResMatchBadge('');
   }
 
   fpdBatchRunning = true;
@@ -12715,6 +13799,309 @@ async function loadLocalVideoHistory(autoSelectFirst = false) {
   }
 }
 
+function _tierBadgeStyle(kind) {
+  if (kind === 'upscaled_4k') return {bg: 'rgba(168,85,247,0.28)', color: '#e9d5ff', border: 'rgba(192,132,252,0.62)'};
+  if (kind === 'upscaled_2k') return {bg: 'rgba(14,165,233,0.24)', color: '#7dd3fc', border: 'rgba(56,189,248,0.58)'};
+  if (kind === 'orig_4k') return {bg: 'rgba(16,185,129,0.22)', color: '#6ee7b7', border: 'rgba(16,185,129,0.52)'};
+  if (kind === 'orig_2k') return {bg: 'rgba(56,189,248,0.18)', color: '#bae6fd', border: 'rgba(56,189,248,0.42)'};
+  return {bg: 'rgba(148,163,184,0.14)', color: '#cbd5e1', border: 'rgba(148,163,184,0.32)'};
+}
+
+let _lbCurrentIdx = -1;
+let _lbScale = 1;
+let _lbTx = 0;
+let _lbTy = 0;
+let _lbDragging = false;
+let _lbDragMoved = false;
+let _lbDragStartX = 0;
+let _lbDragStartY = 0;
+let _lbDragOrigTx = 0;
+let _lbDragOrigTy = 0;
+
+function _getLightboxOneToOneScale() {
+  const img = document.getElementById('lbImage');
+  if (!img || !img.naturalWidth || !img.offsetWidth) return 2.5;
+  return Math.max(1.2, img.naturalWidth / img.offsetWidth);
+}
+
+function _clampLightboxPan() {
+  const img = document.getElementById('lbImage');
+  const stage = document.getElementById('lbStage');
+  if (!img || !stage) return;
+  if (_lbScale <= 1.005) {
+    _lbTx = 0;
+    _lbTy = 0;
+    return;
+  }
+  const scaledW = (img.offsetWidth || 0) * _lbScale;
+  const scaledH = (img.offsetHeight || 0) * _lbScale;
+  const maxTx = Math.max(0, (scaledW - stage.clientWidth) / 2 + 80);
+  const maxTy = Math.max(0, (scaledH - stage.clientHeight) / 2 + 80);
+  _lbTx = Math.max(-maxTx, Math.min(maxTx, _lbTx));
+  _lbTy = Math.max(-maxTy, Math.min(maxTy, _lbTy));
+}
+
+function _applyLightboxTransform() {
+  const img = document.getElementById('lbImage');
+  const btn = document.getElementById('lbZoomBtn');
+  const pctBtn = document.getElementById('lbZoomPctBtn');
+  if (!img) return;
+  _clampLightboxPan();
+  img.style.transform = `translate3d(${_lbTx.toFixed(1)}px, ${_lbTy.toFixed(1)}px, 0) scale(${_lbScale.toFixed(4)})`;
+  const isZoomed = _lbScale > 1.02;
+  img.style.cursor = _lbDragging ? 'grabbing' : (isZoomed ? 'grab' : 'zoom-in');
+  if (btn) {
+    btn.innerText = isZoomed ? '⊡ 适应屏幕' : '🔍 1:1 原尺寸';
+  }
+  if (pctBtn) {
+    if (Math.abs(_lbScale - 1) < 0.02) {
+      pctBtn.innerText = '适应';
+    } else if (img.naturalWidth && img.offsetWidth) {
+      const realPct = Math.round((img.offsetWidth * _lbScale / img.naturalWidth) * 100);
+      pctBtn.innerText = `${realPct}%`;
+    } else {
+      pctBtn.innerText = `${Math.round(_lbScale * 100)}%`;
+    }
+  }
+}
+
+function setMediaLightboxZoom(nextScale, clientX = null, clientY = null) {
+  const img = document.getElementById('lbImage');
+  const stage = document.getElementById('lbStage');
+  if (!img || !stage || img.style.display === 'none') return;
+  const maxScale = Math.max(8, _getLightboxOneToOneScale() * 2.5);
+  const clamped = Math.max(0.5, Math.min(maxScale, nextScale));
+  const oldScale = _lbScale;
+  if (Math.abs(clamped - oldScale) < 0.0005) return;
+  if (clamped <= 1.01 && clamped >= 0.96 && oldScale > 1.01) {
+    _lbScale = 1;
+    _lbTx = 0;
+    _lbTy = 0;
+    _applyLightboxTransform();
+    return;
+  }
+  if (clientX !== null && clientY !== null && clamped > 1.005) {
+    const rect = stage.getBoundingClientRect();
+    const mx = clientX - (rect.left + rect.width / 2);
+    const my = clientY - (rect.top + rect.height / 2);
+    const ratio = clamped / oldScale;
+    _lbTx = mx - (mx - _lbTx) * ratio;
+    _lbTy = my - (my - _lbTy) * ratio;
+  } else if (clamped <= 1.005) {
+    _lbTx = 0;
+    _lbTy = 0;
+  }
+  _lbScale = clamped;
+  _applyLightboxTransform();
+}
+
+function resetMediaLightboxZoom() {
+  _lbScale = 1;
+  _lbTx = 0;
+  _lbTy = 0;
+  _applyLightboxTransform();
+}
+
+function stepMediaLightboxZoom(mult) {
+  setMediaLightboxZoom(_lbScale * mult);
+}
+
+function toggleMediaLightboxZoom(clientX = null, clientY = null) {
+  const img = document.getElementById('lbImage');
+  if (!img || img.style.display === 'none') return;
+  if (_lbScale > 1.05) {
+    resetMediaLightboxZoom();
+  } else {
+    setMediaLightboxZoom(_getLightboxOneToOneScale(), clientX, clientY);
+  }
+}
+
+function onLightboxStageClick(e) {
+  if (_lbDragMoved) {
+    _lbDragMoved = false;
+    return;
+  }
+  if (e && e.target === document.getElementById('lbStage')) {
+    closeMediaLightbox();
+  }
+}
+
+function onLightboxImageClick(e) {
+  if (e) e.stopPropagation();
+  if (_lbDragMoved) {
+    _lbDragMoved = false;
+    return;
+  }
+  toggleMediaLightboxZoom(e ? e.clientX : null, e ? e.clientY : null);
+}
+
+(function initLightboxWheelAndPan() {
+  if (window._easycolabLbWheelBound) return;
+  window._easycolabLbWheelBound = true;
+  const stage = document.getElementById('lbStage');
+  const img = document.getElementById('lbImage');
+  if (stage) {
+    stage.addEventListener('wheel', (e) => {
+      const modal = document.getElementById('mediaLightboxModal');
+      if (!modal || modal.style.display !== 'flex') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const curImg = document.getElementById('lbImage');
+      if (!curImg || curImg.style.display === 'none') return;
+      const rawDy = e.deltaMode === 1 ? (e.deltaY * 32) : (e.deltaMode === 2 ? (e.deltaY * 300) : (e.deltaY || 0));
+      if (!rawDy) return;
+      const clampedDy = Math.max(-240, Math.min(240, rawDy));
+      const coeff = e.ctrlKey ? 0.0085 : 0.0024;
+      const factor = Math.exp(-clampedDy * coeff);
+      setMediaLightboxZoom(_lbScale * factor, e.clientX, e.clientY);
+    }, { passive: false });
+  }
+  if (img) {
+    img.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || _lbScale <= 1.01) return;
+      e.preventDefault();
+      _lbDragging = true;
+      _lbDragMoved = false;
+      _lbDragStartX = e.clientX;
+      _lbDragStartY = e.clientY;
+      _lbDragOrigTx = _lbTx;
+      _lbDragOrigTy = _lbTy;
+      _applyLightboxTransform();
+    });
+  }
+  window.addEventListener('mousemove', (e) => {
+    if (!_lbDragging) return;
+    const dx = e.clientX - _lbDragStartX;
+    const dy = e.clientY - _lbDragStartY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) _lbDragMoved = true;
+    _lbTx = _lbDragOrigTx + dx;
+    _lbTy = _lbDragOrigTy + dy;
+    _applyLightboxTransform();
+  });
+  window.addEventListener('mouseup', () => {
+    if (!_lbDragging) return;
+    _lbDragging = false;
+    _applyLightboxTransform();
+    if (_lbDragMoved) {
+      setTimeout(() => { _lbDragMoved = false; }, 60);
+    }
+  });
+})();
+
+function _updateLightboxMeta(it, natW, natH) {
+  const tierEl = document.getElementById('lbTierBadge');
+  const titleEl = document.getElementById('lbTitle');
+  const metaEl = document.getElementById('lbMeta');
+  const st = _tierBadgeStyle(it.quality_kind);
+  if (tierEl) {
+    tierEl.innerText = it.quality_tier || '原图';
+    tierEl.style.background = st.bg;
+    tierEl.style.color = st.color;
+    tierEl.style.border = `1px solid ${st.border}`;
+  }
+  if (titleEl) {
+    titleEl.innerText = it.short_name || it.name;
+    titleEl.title = it.name;
+  }
+  if (metaEl) {
+    const parts = [];
+    const dim = (natW && natH) ? `${natW}×${natH}` : (it.res_label || '');
+    if (dim) parts.push(dim);
+    if (it.elapsed_time_short) parts.push(`⏱ ${it.elapsed_time_short}`);
+    if (it.size_str || it.size_mb) parts.push(it.size_str || `${it.size_mb}MB`);
+    if (it.date_str) parts.push(it.date_str);
+    parts.push(`${_lbCurrentIdx + 1}/${localHistoryItems.length}`);
+    metaEl.innerText = parts.join(' · ');
+  }
+}
+
+function openMediaLightbox(idx) {
+  if (!Array.isArray(localHistoryItems) || idx < 0 || idx >= localHistoryItems.length) return;
+  _lbCurrentIdx = idx;
+  _lbScale = 1;
+  _lbTx = 0;
+  _lbTy = 0;
+  _lbDragging = false;
+  _lbDragMoved = false;
+  const it = localHistoryItems[idx];
+  selectLocalHistoryItem(idx);
+  const modal = document.getElementById('mediaLightboxModal');
+  const img = document.getElementById('lbImage');
+  const vid = document.getElementById('lbVideo');
+  const zoomBtn = document.getElementById('lbZoomBtn');
+  const zoomCtrls = document.getElementById('lbZoomControls');
+  const dlBtn = document.getElementById('lbDownloadBtn');
+  if (!modal) return;
+  const url = `/api/local_video_file?name=${encodeURIComponent(it.name)}`;
+  const isImg = /\.(png|jpe?g|webp)$/i.test(it.name);
+  if (dlBtn) { dlBtn.href = url; dlBtn.download = it.name; }
+  _updateLightboxMeta(it, 0, 0);
+  if (isImg) {
+    if (vid) { vid.pause(); vid.style.display = 'none'; vid.removeAttribute('src'); }
+    if (zoomBtn) zoomBtn.style.display = 'inline-flex';
+    if (zoomCtrls) zoomCtrls.style.display = 'inline-flex';
+    if (img) {
+      img.onload = () => {
+        _updateLightboxMeta(it, img.naturalWidth, img.naturalHeight);
+        _applyLightboxTransform();
+      };
+      img.src = url;
+      img.style.display = 'block';
+    }
+    _applyLightboxTransform();
+  } else {
+    if (img) { img.style.display = 'none'; img.src = ''; }
+    if (zoomBtn) zoomBtn.style.display = 'none';
+    if (zoomCtrls) zoomCtrls.style.display = 'none';
+    if (vid) {
+      vid.src = url;
+      vid.style.display = 'block';
+      vid.play().catch(() => {});
+    }
+  }
+  modal.style.display = 'flex';
+}
+
+function openCurrentMediaLightbox() {
+  if (!currentSelectedVideoName || !Array.isArray(localHistoryItems)) return;
+  const idx = localHistoryItems.findIndex(x => x.name === currentSelectedVideoName);
+  if (idx >= 0) openMediaLightbox(idx);
+}
+
+function closeMediaLightbox() {
+  const modal = document.getElementById('mediaLightboxModal');
+  const vid = document.getElementById('lbVideo');
+  if (vid) { vid.pause(); vid.removeAttribute('src'); }
+  if (modal) modal.style.display = 'none';
+  _lbCurrentIdx = -1;
+  _lbDragging = false;
+  _lbDragMoved = false;
+}
+
+function stepMediaLightbox(delta) {
+  if (!Array.isArray(localHistoryItems) || !localHistoryItems.length || _lbCurrentIdx < 0) return;
+  const next = (_lbCurrentIdx + delta + localHistoryItems.length) % localHistoryItems.length;
+  openMediaLightbox(next);
+}
+
+async function openMediaLightboxInOS() {
+  if (_lbCurrentIdx < 0 || !localHistoryItems[_lbCurrentIdx]) return;
+  currentSelectedVideoName = localHistoryItems[_lbCurrentIdx].name;
+  if (typeof revealInFinder === 'function') revealInFinder(false);
+}
+
+document.addEventListener('keydown', (e) => {
+  const modal = document.getElementById('mediaLightboxModal');
+  if (!modal || modal.style.display !== 'flex') return;
+  if (e.key === 'Escape') { closeMediaLightbox(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { stepMediaLightbox(-1); e.preventDefault(); }
+  else if (e.key === 'ArrowRight') { stepMediaLightbox(1); e.preventDefault(); }
+  else if (e.key === '+' || e.key === '=') { stepMediaLightboxZoom(1.25); e.preventDefault(); }
+  else if (e.key === '-' || e.key === '_') { stepMediaLightboxZoom(0.8); e.preventDefault(); }
+  else if (e.key === '0') { resetMediaLightboxZoom(); e.preventDefault(); }
+  else if (e.key === '1') { toggleMediaLightboxZoom(); e.preventDefault(); }
+});
+
 function renderLocalHistoryList() {
   const hBox = document.getElementById('mmHistoryList');
   if (!hBox) return;
@@ -12725,38 +14112,43 @@ function renderLocalHistoryList() {
   hBox.innerHTML = localHistoryItems.map((it, idx) => {
     const active = it.name === currentSelectedVideoName;
     const isImgFile = /\.(png|jpe?g|webp)$/i.test(it.name);
-    const isSr = it.name.includes('_ReCaVSR_');
+    const isSr = isImgFile
+      ? /_Qwen21_(?:2K|4K)_/i.test(it.name)
+      : it.name.includes('_ReCaVSR_');
     const rowBg = active ? 'rgba(59,130,246,0.20)' : 'transparent';
-    const rowBorder = active ? '1px solid rgba(59,130,246,0.5)' : '1px solid transparent';
-    const iconColor = active ? '#60a5fa' : (isImgFile ? '#f472b6' : (isSr ? '#a78bfa' : '#94a3b8'));
-    const badgeBg = active ? 'rgba(59,130,246,0.28)' : '#1e293b';
-    const badgeColor = active ? '#60a5fa' : '#94a3b8';
-    const shortBadge = it.elapsed_short
-      ? `<span style="display:inline-flex;align-items:center;justify-content:center;height:22px;background:${badgeBg};color:${badgeColor};border:1px solid ${active ? 'rgba(96,165,250,0.45)' : '#334155'};padding:0 6px;border-radius:6px;font-size:10px;font-weight:700;flex-shrink:0;white-space:nowrap;">${escapeHtml(it.elapsed_short)}</span>`
-      : '';
-    const srAction = isImgFile
-      ? `<button type="button" title="一键将该照片送入 LongCat 数字人开口说话" onclick="event.stopPropagation();selectLocalHistoryItem(${idx});sendCurrentImageToAvatar()" style="height:22px;background:rgba(16,185,129,0.18);color:#6ee7b7;border:1px solid rgba(16,185,129,0.45);padding:0 6px;border-radius:6px;font-size:10px;font-weight:700;cursor:pointer;flex-shrink:0;white-space:nowrap;">🎭数字人</button>`
-      : (isSr
-        ? `<span style="display:inline-flex;align-items:center;justify-content:center;height:22px;background:rgba(139,92,246,0.22);color:#c4b5fd;border:1px solid rgba(139,92,246,0.45);padding:0 6px;border-radius:6px;font-size:10px;font-weight:700;flex-shrink:0;white-space:nowrap;">✨超清</span>`
-        : `<button type="button" title="使用 ReCaVSR 将该视频超分至 2K 超清" onclick="event.stopPropagation();upscaleVideoByName('${escapeHtml(it.name)}')" style="height:22px;background:rgba(139,92,246,0.16);color:#c4b5fd;border:1px solid rgba(139,92,246,0.42);padding:0 6px;border-radius:6px;font-size:10px;font-weight:700;cursor:pointer;flex-shrink:0;white-space:nowrap;">✨2K</button>`);
+    const rowBorder = active ? '1px solid rgba(59,130,246,0.52)' : '1px solid transparent';
+    const tierTxt = it.quality_tier || (isImgFile ? '原图' : '原片');
+    const ts = _tierBadgeStyle(it.quality_kind);
+    const tierPill = `<span style="display:inline-flex;align-items:center;height:17px;padding:0 5px;border-radius:4px;background:${ts.bg};color:${ts.color};border:1px solid ${ts.border};font-size:9.5px;font-weight:800;flex-shrink:0;line-height:1;">${escapeHtml(tierTxt)}</span>`;
+
+    const metaParts = [];
+    if (it.date_str) metaParts.push(it.date_str);
+    if (it.elapsed_time_short) metaParts.push(`⏱${it.elapsed_time_short}`);
+    if (it.size_str || it.size_mb) metaParts.push(it.size_str || `${it.size_mb}MB`);
+    const metaLine = metaParts.join(' · ');
+
+    const srAction = (isImgFile || isSr)
+      ? ''
+      : `<button type="button" title="使用 ReCaVSR 将该视频超分至 2K 超清" onclick="event.stopPropagation();upscaleVideoByName('${escapeHtml(it.name)}')" style="height:22px;background:rgba(139,92,246,0.14);color:#c4b5fd;border:1px solid rgba(139,92,246,0.38);padding:0 6px;border-radius:6px;font-size:10px;font-weight:700;cursor:pointer;flex-shrink:0;white-space:nowrap;">⬆2K</button>`;
     const thumbBorder = active ? '1.5px solid #60a5fa' : '1px solid rgba(148,163,184,0.28)';
-    const thumbUrl = `/api/local_video_thumb?name=${encodeURIComponent(it.name)}&v=${encodeURIComponent(it.size_mb || '')}`;
+    const thumbUrl = `/api/local_video_thumb?name=${encodeURIComponent(it.name)}&v=${encodeURIComponent(it.size_bytes || it.size_mb || '')}`;
+    const fullTitle = `${it.name}${it.res_label ? ' · ' + it.res_label : ''}${it.elapsed_time_short ? ' · 耗时 ' + it.elapsed_time_short : ''} · ${it.size_str || (it.size_mb + 'MB')}（单击预览 · 双击看大图）`;
     return `
-      <div onclick="selectLocalHistoryItem(${idx})" style="display:flex;justify-content:space-between;align-items:center;gap:5px;padding:4px 7px;border-radius:9px;background:${rowBg};border:${rowBorder};cursor:pointer;transition:all 0.12s;">
+      <div onclick="selectLocalHistoryItem(${idx})" ondblclick="openMediaLightbox(${idx})" title="${escapeHtml(fullTitle)}" style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:4px 7px;border-radius:9px;background:${rowBg};border:${rowBorder};cursor:pointer;transition:all 0.12s;user-select:none;">
         <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
           <div style="width:34px;height:42px;border-radius:6px;overflow:hidden;border:${thumbBorder};background:#020617;position:relative;flex-shrink:0;box-shadow:0 2px 6px rgba(0,0,0,0.45);">
             <img loading="lazy" src="${thumbUrl}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;">
-            <span style="position:absolute;bottom:1px;right:1px;font-size:8.5px;line-height:1;padding:1px 2px;border-radius:3px;background:rgba(2,6,23,0.78);color:${iconColor};">${isImgFile ? '🖼️' : '▶️'}</span>
+            <span style="position:absolute;bottom:2px;right:2px;width:14px;height:14px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;background:${isImgFile ? 'rgba(14,116,224,0.9)' : 'rgba(217,72,15,0.92)'};border:1px solid rgba(255,255,255,0.22);color:#fff;box-shadow:0 1px 3px rgba(0,0,0,0.45);">${isImgFile ? '<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.8" fill="currentColor" stroke="none"/><path d="M21 15l-5-5L5 21"/></svg>' : '<svg width="7" height="7" viewBox="0 0 24 24" fill="currentColor"><path d="M6.5 4.2c0-1.1 1.2-1.8 2.1-1.2l12 7.8c.8.5.8 1.8 0 2.3l-12 7.8c-.9.6-2.1-.1-2.1-1.2V4.2z"/></svg>'}</span>
           </div>
           <div style="min-width:0;flex:1;">
-            <div style="font-size:12px;font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(it.name)}">${escapeHtml(it.short_name || it.name)}</div>
-            <div style="font-size:10.5px;color:#94a3b8;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.date_str || '')}</div>
+            <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+              ${tierPill}
+              <span style="font-size:12px;font-weight:700;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.short_name || it.name)}</span>
+            </div>
+            <div style="font-size:10.5px;color:#94a3b8;margin-top:2px;font-family:'SF Mono',Menlo,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(metaLine)}</div>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:3px;flex-shrink:0;">
-          ${srAction}
-          ${shortBadge}
-        </div>
+        ${srAction ? `<div style="display:flex;align-items:center;gap:3px;flex-shrink:0;">${srAction}</div>` : ''}
       </div>`;
   }).join('');
 }
@@ -12770,6 +14162,7 @@ function _updatePreviewMediaMode(fname, url, forceReload = false) {
   const btnFaceFix = document.getElementById('btnH3VideoFaceFix');
   const btnCont = document.getElementById('btnContinueLastFrame');
   const btnRep = document.getElementById('btnReplayVideo');
+  const btnLoop = document.getElementById('btnToggleVideoLoop');
   if (isImg) {
     if (player) { player.pause(); player.style.display = 'none'; }
     if (imgPrev) { imgPrev.src = url; imgPrev.style.display = 'block'; }
@@ -12778,6 +14171,7 @@ function _updatePreviewMediaMode(fname, url, forceReload = false) {
     if (btnFaceFix) btnFaceFix.style.display = 'none';
     if (btnCont) btnCont.style.display = 'none';
     if (btnRep) btnRep.style.display = 'none';
+    if (btnLoop) btnLoop.style.display = 'none';
   } else {
     if (imgPrev) { imgPrev.style.display = 'none'; }
     if (player) {
@@ -12787,6 +14181,7 @@ function _updatePreviewMediaMode(fname, url, forceReload = false) {
         player.src = url + (url.includes('?') ? '&' : '?') + '_v=' + Date.now();
         player.setAttribute('data-fname', fname);
         player.load();
+        try { player.currentTime = 0; } catch (e) {}
       }
     }
     if (imgBtns) imgBtns.style.display = 'none';
@@ -12794,6 +14189,7 @@ function _updatePreviewMediaMode(fname, url, forceReload = false) {
     if (btnFaceFix) btnFaceFix.style.display = 'inline-flex';
     if (btnCont) btnCont.style.display = 'inline-flex';
     if (btnRep) btnRep.style.display = 'inline-flex';
+    if (btnLoop) btnLoop.style.display = 'inline-flex';
   }
 }
 
@@ -12918,21 +14314,19 @@ async function sendCurrentImageToH3Edit() {
       alert('请先在本地历史中选择一张已生成的图片');
       return;
     }
-    h3ImgRefList[0] = dataUrl;
-    const prevEl = document.getElementById('h3ImgRef1Preview');
-    const stEl = document.getElementById('h3ImgRefStatus');
-    if (prevEl) {
-      prevEl.src = dataUrl;
-      prevEl.style.display = 'block';
-    }
-    if (stEl) {
-      stEl.innerText = `👗 已将「${currentSelectedVideoName}」设为 <Picture 1> 主人物底图！在右侧填写新衣服或选择锁脸换装模板即可一键换装！`;
-    }
     switchMiniMaxMode('image');
-    const imgRow = document.getElementById('h3ImageControlRow');
-    if (imgRow) imgRow.scrollIntoView({behavior: 'smooth', block: 'center'});
+    const grid = document.getElementById('fusionSlotsGrid');
+    const togBtn = document.getElementById('btnToggleFusionSlots');
+    if (grid && grid.style.display === 'none') {
+      grid.style.display = 'grid';
+      if (togBtn) togBtn.innerText = '▴ 收起';
+    }
+    await autoDetectAndFocusFaceSlot0(dataUrl);
+    const fRow = document.getElementById('fusionStudioRow');
+    if (fRow) fRow.scrollIntoView({behavior: 'smooth', block: 'center'});
+    showGlobalCopyToast(`👗 已将「${currentSelectedVideoName}」载入【① 人脸照片】槽！可继续上传②服饰/③姿势/④场景或直接写换装要求`);
   } catch (e) {
-    alert('设为 <Picture 1> 失败: ' + e);
+    alert('载入①人脸槽失败: ' + e);
   }
 }
 
@@ -12959,12 +14353,13 @@ function selectLocalHistoryItem(idx) {
     metaEl.title = `${it.name}${it.date_str ? ' · ' + it.date_str : ''}`;
   }
   if (topBadge) {
-    const sizePart = it.size_mb ? ` · ${it.size_mb} MB` : '';
-    if (it.elapsed_long) {
-      topBadge.innerText = `⏱ ${it.elapsed_long}${sizePart}`;
-      topBadge.style.display = 'inline-flex';
-    } else if (it.size_mb) {
-      topBadge.innerText = `📦 ${it.size_mb} MB`;
+    const parts = [];
+    if (it.quality_tier) parts.push(it.quality_tier);
+    if (it.res_label) parts.push(it.res_label);
+    if (it.elapsed_time_short) parts.push(`⏱ ${it.elapsed_long}`);
+    if (it.size_str || it.size_mb) parts.push(it.size_str || `${it.size_mb} MB`);
+    if (parts.length) {
+      topBadge.innerText = parts.join(' · ');
       topBadge.style.display = 'inline-flex';
     } else {
       topBadge.style.display = 'none';
@@ -12981,6 +14376,51 @@ function replayCurrentVideo() {
     player.currentTime = 0;
     player.play().catch(() => {});
   }
+}
+
+function togglePreviewVideoLoop() {
+  const player = document.getElementById('mmVideoPlayer');
+  const btn = document.getElementById('btnToggleVideoLoop');
+  if (!player) return;
+  player.loop = !player.loop;
+  if (btn) {
+    btn.innerText = player.loop ? '🔁 循环:开' : '🔁 循环:关';
+    btn.style.background = player.loop ? 'rgba(59,130,246,0.18)' : '#1e293b';
+    btn.style.borderColor = player.loop ? 'rgba(59,130,246,0.55)' : '#475569';
+    btn.style.color = player.loop ? '#93c5fd' : '#94a3b8';
+  }
+  showGlobalCopyToast(player.loop ? '🔁 已开启预览视频自动循环播放' : '⏹️ 已关闭循环（播完后自动停在首帧）');
+}
+
+function onVideoStepsSliderInput(val) {
+  const lbl = document.getElementById('stepsValLabel');
+  if (lbl) lbl.innerText = val + ' 步';
+  syncRef2vaStepsGuard(false);
+  if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+}
+
+function syncRef2vaStepsGuard(showToastHint = false) {
+  const pill = document.getElementById('ref2vaStepsWarnPill');
+  const lbl = document.getElementById('stepsValLabel');
+  const stEl = document.getElementById('videoSteps');
+  if (!stEl) return;
+  const v = parseInt(stEl.value || '30', 10) || 30;
+  const warn = (currentMiniMaxMode === 'ref2va' && v > 35);
+  if (pill) pill.style.display = warn ? 'inline-flex' : 'none';
+  if (lbl) lbl.style.color = warn ? '#fbbf24' : '#f8fafc';
+  if (warn && showToastHint && typeof showGlobalCopyToast === 'function') {
+    showGlobalCopyToast(`⚡ 当前步数偏高 (${v} 步)，Ref2VA 推荐 28 步可提速 ~45%（点「⚡ 切28步」即可一键切换）`);
+  }
+}
+
+function quickSetRef2vaRecommendedSteps() {
+  const stEl = document.getElementById('videoSteps');
+  const lbl = document.getElementById('stepsValLabel');
+  if (stEl) stEl.value = '28';
+  if (lbl) lbl.innerText = '28 步';
+  syncRef2vaStepsGuard(false);
+  if (typeof saveLocalStudioDraftImmediate === 'function') saveLocalStudioDraftImmediate();
+  if (typeof showGlobalCopyToast === 'function') showGlobalCopyToast('⚡ 已切回 Ref2VA 推荐 28 步（提速 ~45%，画质几乎无损）');
 }
 
 async function revealInFinder(openFolderOnly = false) {
@@ -13113,15 +14553,9 @@ function setVideoBtnRunningState(running, customLabel) {
     if (btnImg) {
       btnImg.setAttribute('data-running', '0');
       btnImg.style.opacity = '1';
-      if (currentImageEngine === 'qwen21') {
-        btnImg.style.background = 'linear-gradient(135deg, #0ea5e9, #8b5cf6)';
-        btnImg.style.boxShadow = '0 6px 16px -4px rgba(56,189,248,0.45)';
-        btnImg.innerText = '🎨 立即生成 Qwen-2.1 满血图';
-      } else {
-        btnImg.style.background = 'linear-gradient(135deg, #ec4899, #9333ea)';
-        btnImg.style.boxShadow = '0 6px 16px -4px rgba(236,72,153,0.45)';
-        btnImg.innerText = '📸 立即生成 4K 写真图片';
-      }
+      btnImg.style.background = 'linear-gradient(135deg, #ec4899, #9333ea)';
+      btnImg.style.boxShadow = '0 6px 16px -4px rgba(236,72,153,0.45)';
+      btnImg.innerText = '📸 立即生成 4K 写真图片';
     }
     if (typeof updateFusionRunBtnLabel === 'function') updateFusionRunBtnLabel();
     if (btnFus) {
@@ -13164,6 +14598,10 @@ async function stopActiveVideoTask(targetMode = 'auto') {
   fpdBatchCancelled = true;
   fpdBatchRunning = false;
   fusionBatchCancelled = true;
+  if (typeof _abState !== 'undefined' && _abState.running) {
+    _abState.stopped = true;
+    _abState.paused = false;
+  }
   autoUpscaleQueue = [];
   autoUpscaleBatchTotal = 0;
   autoUpscaleBatchDone = 0;
@@ -13266,14 +14704,255 @@ function autoDetectBestH3SentinelLora() {
   return { path: '', label: '🎯 自动匹配: 🚫 原生基座直出 (无需额外LoRA)', weight: '0.85' };
 }
 
-function autoSyncSpecsFromPrompt() {
+let _autoResFlashTimer = null;
+function _setAutoResMatchBadge(tagText, flashWrap = false) {
+  const badge = document.getElementById('autoResMatchBadge');
+  const wrap = document.getElementById('resControlWrap');
+  if (badge) {
+    if (tagText) {
+      badge.innerText = `🤖 ${tagText}`;
+      badge.style.display = 'inline-flex';
+    } else {
+      badge.innerText = '';
+      badge.style.display = 'none';
+    }
+  }
+  if (flashWrap && wrap) {
+    wrap.style.borderColor = 'rgba(16,185,129,0.85)';
+    wrap.style.boxShadow = '0 0 0 2px rgba(16,185,129,0.22)';
+    if (_autoResFlashTimer) clearTimeout(_autoResFlashTimer);
+    _autoResFlashTimer = setTimeout(() => {
+      wrap.style.borderColor = 'var(--border)';
+      wrap.style.boxShadow = 'none';
+    }, 950);
+  }
+}
+
+function onUserManualVideoResChange() {
+  window._userManualResOverride = true;
+  window._videoResWasAutoSet = false;
+  _setAutoResMatchBadge('');
+  if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+}
+
+function _stripNegativePromptForSpecSync(rawText) {
+  return String(rawText || '')
+    .replace(/(?:^|[\n。；;])\s*(?:负面提示词|反向提示词|负向提示词|负面词|Negative\s*Prompt)\s*[:：][\s\S]*$/i, '')
+    .trim();
+}
+
+function _detectPromptResolutionSpec(rawText, mode, currentVal = '') {
+  const posText = _stripNegativePromptForSpecSync(rawText);
+  if (!posText) return null;
+  // 剔除明确否定语境中的画幅词（如“不要竖屏”“避免横屏裁剪”“非16:9”）
+  const cleanText = posText.replace(
+    /(?:不要|避免|禁止|切忌|非|不是|拒绝|勿用|无需|no\s+|not\s+|avoid\s+)\s*(?:使用|采用|输出|生成)?\s*(?:竖屏|竖版|竖幅|横屏|横版|横幅|方形|正方形|宽屏|9\s*[:：∶︰\/比]\s*16|16\s*[:：∶︰\/比]\s*9|3\s*[:：∶︰\/比]\s*4|2\s*[:：∶︰\/比]\s*3|4\s*[:：∶︰\/比]\s*3|3\s*[:：∶︰\/比]\s*2|4\s*[:：∶︰\/比]\s*5|1\s*[:：∶︰\/比]\s*1)/gi,
+    ' '
+  );
+  const isImg = (mode === 'image');
+  const wants2K = /(?:^|[^\dA-Za-z])2\s*K(?:[^\dA-Za-z]|$)|极速\s*2K/i.test(cleanText)
+    && !/(?:^|[^\dA-Za-z])[48]\s*K(?:[^\dA-Za-z]|$)/i.test(cleanText);
+  const wants720p = /(?:^|[^\dA-Za-z])720\s*p(?:[^\dA-Za-z]|$)/i.test(cleanText);
+  const curIs720 = (currentVal === '720x1280' || currentVal === '1280x720');
+
+  // Helper: 将任意比例值映射到当前模式的最近原生分辨率
+  const _mapAspectRatioValue = (w, h, tagOverride = '') => {
+    if (!w || !h) return null;
+    const r = w / h;
+    if (isImg) {
+      const candidates = wants2K
+        ? [
+            { res: '1152x2048', ratio: 9 / 16, tag: '2K 9:16' },
+            { res: '1536x2048', ratio: 3 / 4, tag: '2K 3:4' },
+            { res: '2048x1152', ratio: 16 / 9, tag: '2K 16:9' },
+            { res: '4096x4096', ratio: 1, tag: '1:1' },
+          ]
+        : [
+            { res: '3072x5472', ratio: 9 / 16, tag: '9:16' },
+            { res: '3360x5024', ratio: 2 / 3, tag: '2:3' },
+            { res: '3552x4736', ratio: 3 / 4, tag: '3:4' },
+            { res: '4096x4096', ratio: 1, tag: '1:1' },
+            { res: '4736x3552', ratio: 4 / 3, tag: '4:3' },
+            { res: '5024x3360', ratio: 3 / 2, tag: '3:2' },
+            { res: '5472x3072', ratio: 16 / 9, tag: '16:9' },
+          ];
+      let best = candidates[0];
+      let bestDiff = Infinity;
+      for (const c of candidates) {
+        const diff = Math.abs(Math.log(r / c.ratio));
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          best = c;
+        }
+      }
+      return { res: best.res, tag: tagOverride || best.tag };
+    } else {
+      if (r < 0.9) return { res: (wants720p || curIs720) ? '720x1280' : '480x832', tag: tagOverride || '9:16' };
+      if (r > 1.12) return { res: (wants720p || curIs720) ? '1280x720' : '832x480', tag: tagOverride || '16:9' };
+      return { res: '640x640', tag: tagOverride || '1:1' };
+    }
+  };
+
+  // ==================== Tier 1：明确像素尺寸（最高优先级） ====================
+  if (isImg) {
+    const exactImgDims = [
+      [/3552\s*[x×*]\s*4736/i, '3552x4736', '3552×4736'],
+      [/3360\s*[x×*]\s*5024/i, '3360x5024', '3360×5024'],
+      [/5024\s*[x×*]\s*3360/i, '5024x3360', '5024×3360'],
+      [/3072\s*[x×*]\s*5472/i, '3072x5472', '3072×5472'],
+      [/5472\s*[x×*]\s*3072/i, '5472x3072', '5472×3072'],
+      [/4736\s*[x×*]\s*3552/i, '4736x3552', '4736×3552'],
+      [/4096\s*[x×*]\s*4096/i, '4096x4096', '4096×4096'],
+      [/2048\s*[x×*]\s*1152/i, '2048x1152', '2048×1152'],
+      [/1152\s*[x×*]\s*2048/i, '1152x2048', '1152×2048'],
+      [/1536\s*[x×*]\s*2048/i, '1536x2048', '1536×2048'],
+    ];
+    for (const [re, res, tag] of exactImgDims) {
+      if (re.test(cleanText)) return { res, tag };
+    }
+  } else {
+    const exactVidDims = [
+      [/720\s*[x×*]\s*1280/i, '720x1280', '720×1280'],
+      [/1280\s*[x×*]\s*720/i, '1280x720', '1280×720'],
+      [/480\s*[x×*]\s*832/i, '480x832', '480×832'],
+      [/832\s*[x×*]\s*480/i, '832x480', '832×480'],
+      [/640\s*[x×*]\s*640/i, '640x640', '640×640'],
+    ];
+    for (const [re, res, tag] of exactVidDims) {
+      if (re.test(cleanText)) return { res, tag };
+    }
+  }
+  const mAnyPx = cleanText.match(/(?:^|[^\d])(\d{3,4})\s*[x×*]\s*(\d{3,4})(?:[^\d]|$)/i);
+  if (mAnyPx) {
+    const pw = parseInt(mAnyPx[1], 10);
+    const ph = parseInt(mAnyPx[2], 10);
+    if (pw >= 480 && pw <= 8192 && ph >= 480 && ph <= 8192) {
+      return _mapAspectRatioValue(pw, ph, `${pw}×${ph}`);
+    }
+  }
+
+  // ==================== Tier 2：明确数字/中文画幅比例（优先于泛化“竖屏/横屏/手机前置”） ====================
+  // 注意：斜杠形式（如 3/4 侧脸、2/3 高度）严格过滤人像角度/占比词，1:1 严格过滤“1:1复刻/还原”
+  const ratioHits = [];
+  const _pushHit = (idx, ratioKey, labeled) => {
+    ratioHits.push({ idx, ratioKey, labeled });
+  };
+  const _scanRe = (re, ratioKey, isLabeledFn) => {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(cleanText)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const before = cleanText.slice(Math.max(0, start - 16), start);
+      const after = cleanText.slice(end, Math.min(cleanText.length, end + 16));
+      if (isLabeledFn === 'guard_angle') {
+        // 避免“3/4侧脸 / 3/4侧面 / 3/4身 / 2/3高度”误判为画幅比例
+        if (/^\s*(?:侧|角|视|身|头|脸|长|高|宽|处|位置|面积|空间|时间|进度|人像角|view|angle|profile|turn|body|shot|face|length)/i.test(after)) {
+          continue;
+        }
+      }
+      if (isLabeledFn === 'guard_one_to_one') {
+        if (/^\s*(?:复刻|还原|保留|克隆|照搬|跟随|锁脸|移植|复制|同步|对应|对齐|一致|等比)/i.test(after)) {
+          continue;
+        }
+        const okBefore = /(?:--ar|画幅|比例|构图|尺寸|输出|长宽比|宽高比|改为|转为|调整为|aspect\s*ratio|ratio)\s*[:：为是=\s]?$/i.test(before);
+        const okAfter = /^\s*(?:方形|正方形|正方|方图|画幅|比例|构图|海报|头像|封面|square)/i.test(after);
+        if (!okBefore && !okAfter) continue;
+      }
+      const hasLabelBefore = /(?:--ar|画幅|比例|构图|尺寸|输出|长宽比|宽高比|改为|转为|调整为|切换为|aspect\s*ratio|ratio)\s*[:：为是=\s]?$/i.test(before);
+      const hasLabelAfter = /^\s*(?:画幅|比例|构图|竖屏|竖版|竖幅|横屏|横版|横幅|方形|正方形|海报|写真|人像|电影|宽屏|全屏|portrait|vertical|landscape|square)/i.test(after);
+      _pushHit(start, ratioKey, hasLabelBefore || hasLabelAfter);
+    }
+  };
+
+  _scanRe(/(?:^|[^\d])9\s*[:：∶︰\/比]\s*16(?=$|[^\d])|九比十六/gi, '9:16');
+  _scanRe(/(?:^|[^\d])16\s*[:：∶︰\/比]\s*9(?=$|[^\d])|十六比九/gi, '16:9');
+  _scanRe(/(?:^|[^\d])21\s*[:：∶︰\/比]\s*9(?=$|[^\d])|(?:^|[^\d])2\.3[59]\s*[:：∶比]\s*1(?=$|[^\d])/gi, '21:9');
+  _scanRe(/(?:^|[^\d])3\s*[:：∶︰比]\s*4(?=$|[^\d])|三比四/gi, '3:4', 'guard_angle');
+  _scanRe(/(?:^|[^\d])3\s*\/\s*4(?=$|[^\d])/gi, '3:4', 'guard_angle');
+  _scanRe(/(?:^|[^\d])4\s*[:：∶︰比]\s*5(?=$|[^\d])|四比五/gi, '4:5', 'guard_angle');
+  _scanRe(/(?:^|[^\d])4\s*\/\s*5(?=$|[^\d])/gi, '4:5', 'guard_angle');
+  _scanRe(/(?:^|[^\d])2\s*[:：∶︰比]\s*3(?=$|[^\d])|(?:二|两)比三/gi, '2:3', 'guard_angle');
+  _scanRe(/(?:^|[^\d])2\s*\/\s*3(?=$|[^\d])/gi, '2:3', 'guard_angle');
+  _scanRe(/(?:^|[^\d])3\s*[:：∶︰比]\s*2(?=$|[^\d])|三比二/gi, '3:2', 'guard_angle');
+  _scanRe(/(?:^|[^\d])3\s*\/\s*2(?=$|[^\d])/gi, '3:2', 'guard_angle');
+  _scanRe(/(?:^|[^\d])4\s*[:：∶︰比]\s*3(?=$|[^\d])|四比三/gi, '4:3', 'guard_angle');
+  _scanRe(/(?:^|[^\d])4\s*\/\s*3(?=$|[^\d])/gi, '4:3', 'guard_angle');
+  _scanRe(/(?:^|[^\d])1\s*[:：∶︰比]\s*1(?=$|[^\d])|一比一/gi, '1:1', 'guard_one_to_one');
+  // 额外支持带标签的“3×4画幅 / 画幅2×3”等乘号写法
+  _scanRe(/(?:画幅|比例|构图)\s*[:：为是]?\s*9\s*[x×]\s*16|9\s*[x×]\s*16\s*(?:画幅|比例|构图|竖屏|竖版)/gi, '9:16');
+  _scanRe(/(?:画幅|比例|构图)\s*[:：为是]?\s*16\s*[x×]\s*9|16\s*[x×]\s*9\s*(?:画幅|比例|构图|横屏|横版)/gi, '16:9');
+  _scanRe(/(?:画幅|比例|构图)\s*[:：为是]?\s*3\s*[x×]\s*4|3\s*[x×]\s*4\s*(?:画幅|比例|构图|竖屏|竖版)/gi, '3:4');
+  _scanRe(/(?:画幅|比例|构图)\s*[:：为是]?\s*2\s*[x×]\s*3|2\s*[x×]\s*3\s*(?:画幅|比例|构图|竖屏|竖版)/gi, '2:3');
+  _scanRe(/(?:画幅|比例|构图)\s*[:：为是]?\s*3\s*[x×]\s*2|3\s*[x×]\s*2\s*(?:画幅|比例|构图|横屏|横版)/gi, '3:2');
+  _scanRe(/(?:画幅|比例|构图)\s*[:：为是]?\s*4\s*[x×]\s*3|4\s*[x×]\s*3\s*(?:画幅|比例|构图|横屏|横版)/gi, '4:3');
+
+  if (ratioHits.length > 0) {
+    ratioHits.sort((a, b) => a.idx - b.idx);
+    const labeledHits = ratioHits.filter(h => h.labeled);
+    const chosen = labeledHits.length > 0 ? labeledHits[labeledHits.length - 1] : ratioHits[0];
+    const rk = chosen.ratioKey;
+    if (isImg) {
+      if (rk === '9:16') return { res: wants2K ? '1152x2048' : '3072x5472', tag: wants2K ? '2K 9:16' : '9:16' };
+      if (rk === '16:9' || rk === '21:9') return { res: wants2K ? '2048x1152' : '5472x3072', tag: wants2K ? '2K 16:9' : (rk === '21:9' ? '21:9→16:9' : '16:9') };
+      if (rk === '3:4' || rk === '4:5') return { res: wants2K ? '1536x2048' : '3552x4736', tag: wants2K ? '2K 3:4' : (rk === '4:5' ? '4:5→3:4' : '3:4') };
+      if (rk === '2:3') return { res: '3360x5024', tag: '2:3' };
+      if (rk === '3:2') return { res: '5024x3360', tag: '3:2' };
+      if (rk === '4:3') return { res: '4736x3552', tag: '4:3' };
+      if (rk === '1:1') return { res: '4096x4096', tag: '1:1' };
+    } else {
+      if (rk === '9:16' || rk === '3:4' || rk === '2:3' || rk === '4:5') {
+        return { res: (wants720p || curIs720) ? '720x1280' : '480x832', tag: rk };
+      }
+      if (rk === '16:9' || rk === '21:9' || rk === '4:3' || rk === '3:2') {
+        return { res: (wants720p || curIs720) ? '1280x720' : '832x480', tag: rk };
+      }
+      if (rk === '1:1') return { res: '640x640', tag: '1:1' };
+    }
+  }
+
+  // ==================== Tier 3：兜底泛化方向词（仅当未写明确数字比例时生效） ====================
+  if (isImg) {
+    if (/竖屏|手机前置|自拍竖屏|手机全屏|抖音竖屏|小红书全屏|vertical\s*screen|phone\s*screen/i.test(cleanText)) {
+      return { res: wants2K ? '1152x2048' : '3072x5472', tag: wants2K ? '2K 竖屏' : '竖屏 9:16' };
+    }
+    if (/竖版|竖幅|竖构图|纵向构图|竖向构图|垂直构图|人像竖|全身竖|vertical\s*(?:portrait|composition|frame|shot)|portrait\s*(?:orientation|framing|composition|aspect)/i.test(cleanText)) {
+      return { res: wants2K ? '1536x2048' : '3552x4736', tag: wants2K ? '2K 竖版' : '竖版 3:4' };
+    }
+    if (/横屏|电影宽屏|宽幅横屏|宽银幕|电影宽幅|电影画幅|cinemascope|widescreen/i.test(cleanText)) {
+      return { res: wants2K ? '2048x1152' : '5472x3072', tag: wants2K ? '2K 横屏' : '横屏 16:9' };
+    }
+    if (/横版|横幅|横构图|横向构图|水平构图|宽幅构图|landscape\s*(?:orientation|framing|composition|aspect)|horizontal\s*(?:composition|frame|shot)/i.test(cleanText)) {
+      return { res: '5024x3360', tag: '横版 3:2' };
+    }
+    if (/正方形|方形构图|方形画幅|正方构图|方图|square\s*(?:format|frame|composition|aspect)/i.test(cleanText)) {
+      return { res: '4096x4096', tag: '方形 1:1' };
+    }
+  } else {
+    if (/竖屏|竖版|竖幅|竖构图|抖音网红|手机前置|自拍竖屏|vertical\s*video|portrait\s*orientation/i.test(cleanText)) {
+      return { res: (wants720p || curIs720) ? '720x1280' : '480x832', tag: '竖屏 9:16' };
+    }
+    if (/横屏|横版|横幅|横构图|宽幅横屏|电影宽屏|widescreen|landscape\s*orientation/i.test(cleanText)) {
+      return { res: (wants720p || curIs720) ? '1280x720' : '832x480', tag: '横屏 16:9' };
+    }
+    if (/正方形|方形构图|方形画幅|方图|square\s*(?:video|format|frame)/i.test(cleanText)) {
+      return { res: '640x640', tag: '方形 1:1' };
+    }
+  }
+  return null;
+}
+
+function autoSyncSpecsFromPrompt(opts = {}) {
+  const forceResync = Boolean(opts && opts.forceResync);
   const p1 = ((document.getElementById('videoPrompt') || {}).value || '').trim();
   const p2 = ((document.getElementById('videoSoundPrompt') || {}).value || '').trim();
   const p3 = ((document.getElementById('videoMusicPrompt') || {}).value || '').trim();
   const fullText = `${p1}\n${p2}\n${p3}`.trim();
+  const posText = _stripNegativePromptForSpecSync(fullText);
   const chkSix = document.getElementById('chkAutoH3SixSection');
   const txtSix = document.getElementById('txtAutoH3SixSection');
   const lblSix = document.getElementById('lblAutoH3SixSection');
+  const resSel = document.getElementById('videoRes');
   if (!fullText) {
     if (chkSix) chkSix.checked = true;
     if (txtSix) txtSix.innerText = '📜 智能H3六段式编译 (自动)';
@@ -13289,13 +14968,21 @@ function autoSyncSpecsFromPrompt() {
       autoBadge.style.borderColor = 'rgba(148,163,184,0.35)';
       autoBadge.style.color = '#94a3b8';
     }
+    _setAutoResMatchBadge('');
+    if (resSel && currentMiniMaxMode === 'image' && window._videoResWasAutoSet && !window._userManualResOverride) {
+      if (Array.from(resSel.options || []).some(o => o.value === 'auto')) {
+        resSel.value = 'auto';
+      }
+      window._videoResWasAutoSet = false;
+      window._lastAutoDetectedResKey = '';
+    }
     return;
   }
 
   // 0. 智能判定是否开启 H3 六段式防崩编译
   const hasRefFrame = (currentMiniMaxMode === 'fl2va' && Boolean(firstFrameB64));
   const isAlreadySixSec = /subject_definitions:|retention_analysis:/i.test(p1);
-  const hasMultiTimelineOrDirectorSections = /【[^】]{2,20}】/.test(fullText) || ((fullText.match(/(?:^|[^\d.])\d{1,2}(?:\.\d+)?\s*(?:秒|s)?\s*[-~–—至到]\s*\d{1,2}(?:\.\d+)?\s*(?:秒|s\b)/gi) || []).length >= 2);
+  const hasMultiTimelineOrDirectorSections = /【[^】]{2,20}】/.test(posText) || ((posText.match(/(?:^|[^\d.])\d{1,2}(?:\.\d+)?\s*(?:秒|s)?\s*[-~–—至到]\s*\d{1,2}(?:\.\d+)?\s*(?:秒|s\b)/gi) || []).length >= 2);
   if (chkSix && txtSix && lblSix) {
     if (isAlreadySixSec || (hasMultiTimelineOrDirectorSections && !hasRefFrame)) {
       chkSix.checked = false;
@@ -13312,44 +14999,51 @@ function autoSyncSpecsFromPrompt() {
     }
   }
 
-  // 1. 自动识别画幅比例 (9:16 竖屏 / 16:9 横屏 / 1:1 方形 / 3:4 / 2:3 / 4:3)
-  const resSel = document.getElementById('videoRes');
+  // 1. 自动识别画幅比例 (严格三级优先：明确像素 > 明确数字/中文比例 > 泛化方向词，且隔离负面词)
   if (resSel) {
-    if (currentMiniMaxMode === 'image') {
-      if (/(?:^|[^\d])9\s*[:：\/]\s*16(?:[^\d]|$)|竖屏|手机前置|自拍竖屏/i.test(fullText)) {
-        resSel.value = '3072x5472';
-      } else if (/(?:^|[^\d])16\s*[:：\/]\s*9(?:[^\d]|$)|横屏|电影宽屏|widescreen/i.test(fullText)) {
-        resSel.value = '5472x3072';
-      } else if (/(?:^|[^\d])3\s*[:：\/]\s*4(?:[^\d]|$)/i.test(fullText)) {
-        resSel.value = '3552x4736';
-      } else if (/(?:^|[^\d])2\s*[:：\/]\s*3(?:[^\d]|$)/i.test(fullText)) {
-        resSel.value = '3360x5024';
-      } else if (/(?:^|[^\d])4\s*[:：\/]\s*3(?:[^\d]|$)/i.test(fullText)) {
-        resSel.value = '4736x3552';
-      } else if (/(?:比例|画幅|构图)\s*[:：]?\s*1\s*[:：]\s*1\b|1\s*[:：]\s*1\s*(?:方形|正方形|画幅|比例)/i.test(fullText)) {
-        resSel.value = '4096x4096';
-      }
-    } else {
-      if (/720\s*[x×*]\s*1280/i.test(fullText)) {
-        resSel.value = '720x1280';
-      } else if (/1280\s*[x×*]\s*720/i.test(fullText)) {
-        resSel.value = '1280x720';
-      } else if (/480\s*[x×*]\s*832|(?:^|[^\d])9\s*[:：\/]\s*16(?:[^\d]|$)|竖屏|竖版|竖幅|抖音网红|手机前置|自拍竖屏|vertical\s*video|portrait\s*orientation/i.test(fullText)) {
-        if (resSel.value !== '720x1280') resSel.value = '480x832';
-      } else if (/832\s*[x×*]\s*480|(?:^|[^\d])16\s*[:：\/]\s*9(?:[^\d]|$)|横屏|横版|宽幅横屏|电影宽屏|widescreen|landscape\s*orientation/i.test(fullText)) {
-        if (resSel.value !== '1280x720') resSel.value = '832x480';
-      } else if (/640\s*[x×*]\s*640|(?:比例|画幅|构图)\s*[:：]?\s*1\s*[:：]\s*1\b|1\s*[:：]\s*1\s*(?:方形|正方形|画幅|比例)/i.test(fullText)) {
-        resSel.value = '640x640';
+    const skipRef2AutoPrompt = (
+      currentMiniMaxMode === 'ref2va'
+      && Boolean(ref2vaSrcVideoB64 || ref2vaGuideVideoName)
+      && Boolean(window._ref2vaPromptWasAuto)
+    );
+    if (!skipRef2AutoPrompt) {
+      const detected = _detectPromptResolutionSpec(fullText, currentMiniMaxMode, resSel.value || '');
+      if (detected && detected.res && Array.from(resSel.options || []).some(o => o.value === detected.res)) {
+        const detectedKey = `${currentMiniMaxMode}:${detected.res}`;
+        const shouldApply = forceResync
+          || !window._userManualResOverride
+          || (detectedKey !== window._lastAutoDetectedResKey);
+        if (shouldApply) {
+          const prevVal = resSel.value;
+          resSel.value = detected.res;
+          window._userManualResOverride = false;
+          window._videoResWasAutoSet = true;
+          window._lastAutoDetectedResKey = detectedKey;
+          _setAutoResMatchBadge(detected.tag, prevVal !== detected.res);
+          if (prevVal !== detected.res && typeof saveLocalStudioDraftDebounced === 'function') {
+            saveLocalStudioDraftDebounced();
+          }
+        }
+      } else {
+        _setAutoResMatchBadge('');
+        if (currentMiniMaxMode === 'image' && window._videoResWasAutoSet && !window._userManualResOverride) {
+          if (Array.from(resSel.options || []).some(o => o.value === 'auto')) {
+            resSel.value = 'auto';
+            if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+          }
+          window._videoResWasAutoSet = false;
+          window._lastAutoDetectedResKey = '';
+        }
       }
     }
   }
 
-  // 2. 自动识别视频任意秒数 (支持 3s~30s 任意时长，如 "15秒" / "25s" / 时间轴 "0.0–3.0秒...19.0–25.0秒")
+  // 2. 自动识别视频任意秒数 (支持 3s~30s 任意时长，如 "15秒" / "25s" / 时间轴 "0.0–3.0秒...19.0–25.0秒"，已隔离负面词)
   if (currentMiniMaxMode !== 'image' && currentMiniMaxMode !== 'avatar') {
     let detectedSec = 0;
-    const mExplicit = fullText.match(/(?:总?时长|视频时长|全片时长|全长|时长约?|duration)\s*[:：约为≈]?\s*(\d{1,2}(?:\.\d+)?)\s*(?:秒|s\b|sec)/i)
-      || fullText.match(/(?:^|[^\d~–—.-])(\d{1,2}(?:\.\d+)?)\s*(?:秒|s)\s*(?:视频|短片|成片|镜头|长镜头|一镜到底|竖屏|横屏|画面|片段)/i)
-      || fullText.match(/【\s*(\d{1,2}(?:\.\d+)?)\s*(?:秒|s)\s*】/i);
+    const mExplicit = posText.match(/(?:总?时长|视频时长|全片时长|全长|时长约?|duration)\s*[:：约为≈]?\s*(\d{1,2}(?:\.\d+)?)\s*(?:秒|s\b|sec)/i)
+      || posText.match(/(?:^|[^\d~–—.-])(\d{1,2}(?:\.\d+)?)\s*(?:秒|s)\s*(?:视频|短片|成片|镜头|长镜头|一镜到底|竖屏|横屏|画面|片段)/i)
+      || posText.match(/【\s*(\d{1,2}(?:\.\d+)?)\s*(?:秒|s)\s*】/i);
     if (mExplicit) {
       const v = Math.round(parseFloat(mExplicit[1]));
       if (v >= 3 && v <= 30) detectedSec = v;
@@ -13358,7 +15052,7 @@ function autoSyncSpecsFromPrompt() {
       let maxRangeEnd = 0;
       const rangeRe = /(?:^|[^\d.])(\d{1,2}(?:\.\d+)?)\s*(?:秒|s)?\s*[-~–—至到]\s*(\d{1,2}(?:\.\d+)?)\s*(?:秒|s\b|sec)/gi;
       let mR;
-      while ((mR = rangeRe.exec(fullText)) !== null) {
+      while ((mR = rangeRe.exec(posText)) !== null) {
         const sVal = parseFloat(mR[1]);
         const eVal = parseFloat(mR[2]);
         if (eVal > sVal && sVal >= 0 && eVal >= 3 && eVal <= 30) {
@@ -13368,7 +15062,7 @@ function autoSyncSpecsFromPrompt() {
       if (maxRangeEnd >= 3) detectedSec = Math.round(maxRangeEnd);
     }
     if (!detectedSec) {
-      const mStand = fullText.match(/(?:^|[\s，,。、；;：（(【\[])(\d{1,2})\s*(?:秒|s\b)(?!\s*(?:处|时|后|前|内|左右|开始|进入))/i);
+      const mStand = posText.match(/(?:^|[\s，,。、；;：（(【\[])(\d{1,2})\s*(?:秒|s\b)(?!\s*(?:处|时|后|前|内|左右|开始|进入))/i);
       if (mStand) {
         const v = parseInt(mStand[1], 10);
         if (v >= 4 && v <= 30) detectedSec = v;
@@ -13570,6 +15264,10 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
     await stopFusionBatchGenerate();
     return;
   }
+  if (window._ref2vaLongSplitActive && !window._ref2vaLongSplitInside) {
+    await stopRef2vaLongSplitRun();
+    return;
+  }
   if ((btnVid && btnVid.getAttribute('data-running') === '1') || (btnImg && btnImg.getAttribute('data-running') === '1')) {
     await stopActiveVideoTask('video');
     return;
@@ -13606,22 +15304,25 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
     startRef2vaBatchQueue(forceInterruptLlm);
     return;
   }
+  if (isRef2Mode && !window._ref2vaLongSplitInside && !window._ref2vaLongSplitActive && ref2vaSrcVideoB64) {
+    const chkSplit = document.getElementById('chkRef2vaAutoLongSplit');
+    const longSegs = (typeof _getCurrentRef2vaLongSegments === 'function') ? _getCurrentRef2vaLongSegments() : [];
+    if (chkSplit && chkSplit.checked && longSegs.length >= 2) {
+      await startRef2vaLongSplitRun(longSegs, forceInterruptLlm);
+      return;
+    }
+  }
   if (isRef2Mode && !ref2vaGuideVideoName && !ref2vaSrcVideoB64 && !ref2vaImgSlots.some(Boolean)) {
     alert('请先上传动作/白模参考视频（或从 𝕏 灵感库一键导入），再点击生成！');
     return;
   }
   let autoDirRes = { applied: false, prompt: prompt, label: '' };
-  if (isImgMode && (currentImageEngine === 'qwen21' || forceTarget === 'qwen_image')) {
-    await startQwenImage21Generate(forceInterruptLlm);
-    return;
-  }
   if (isImgMode) {
-    autoDirRes = maybeAutoDirectImagePrompt(prompt);
-    const effectiveImgPrompt = autoDirRes.applied ? autoDirRes.prompt : prompt;
     const hasAnyFusionSlot = Boolean(fusionSlotsB64[0] || fusionTargetList[0] || fusionTargetList[1] || fusionSlotsB64[2]);
     if (hasAnyFusionSlot) {
+      // 四宫格多图合成时严禁触发「自动人像导演」扩写（防止自动导演注入假窗光/冷白光线或与 <Picture 1~4> 冲突的参考图序号）
       const fpInp = document.getElementById('fusionPropsActionInput');
-      if (fpInp) fpInp.value = effectiveImgPrompt;
+      if (fpInp) fpInp.value = prompt;
       const fResSel = document.getElementById('fusionResSelect');
       const vResVal = (document.getElementById('videoRes') || {}).value || 'auto';
       if (fResSel) {
@@ -13631,6 +15332,8 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
       await startFusionStudioGenerate(forceInterruptLlm);
       return;
     }
+    autoDirRes = maybeAutoDirectImagePrompt(prompt);
+    const effectiveImgPrompt = autoDirRes.applied ? autoDirRes.prompt : prompt;
     if (!effectiveImgPrompt) {
       alert('请输入 4K 写真画面提示词（或在上方四宫格上传参考图进行换脸换装）！');
       return;
@@ -13672,7 +15375,7 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
     fps: parseInt(document.getElementById('videoFps').value || '24', 10),
     seed: seedVal,
     randomize_seed: randSeed,
-    batch_count: isImgMode ? 1 : selectedBatchCount,
+    batch_count: selectedBatchCount,
     auto_h3_six_section: isRef2Mode ? false : autoSixSec,
     force_interrupt_llm: Boolean(forceInterruptLlm),
   };
@@ -13685,7 +15388,9 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
     payload.first_frame_b64 = firstFrameB64;
     if (lastFrameB64) payload.last_frame_b64 = lastFrameB64;
   } else if (isRef2Mode) {
+    if (typeof syncRef2vaBgmMode === 'function') syncRef2vaBgmMode(true);
     payload.mode = 'ref2va';
+    payload.ref2va_speed_mode = ((document.getElementById('selRef2vaSpeedMode') || {}).value) || 'balanced';
     payload.ref_images_b64 = ref2vaImgSlots.filter(Boolean);
     if (ref2vaGuideVideoName) {
       payload.ref_video_name = ref2vaGuideVideoName;
@@ -13702,9 +15407,9 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
     window._lastRef2vaJobMeta = {
       mode: 'ref2va',
       start_sec: payload.start_sec,
-      mux_orig_bgm: Boolean((document.getElementById('chkRef2vaMuxOrigBgm') || {}).checked),
+      mux_orig_bgm: Boolean(!window._ref2vaLongSplitSuppressPost && (document.getElementById('chkRef2vaMuxOrigBgm') || {}).checked),
       auto_facefix: Boolean((document.getElementById('chkRef2vaAutoFaceFix') || {}).checked),
-      auto_shutdown: Boolean((document.getElementById('chkRef2vaAutoShutdown') || {}).checked),
+      auto_shutdown: false,
       face_b64: ref2vaImgSlots[0] || '',
       src_video_b64: ref2vaSrcVideoB64 || '',
     };
@@ -13736,7 +15441,7 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
   const pWrap = document.getElementById('videoProgressWrap');
   const pBar = document.getElementById('videoProgressBar');
   const runningBtnText = isImgMode
-    ? '🛑 生成 4K 图中 (点击停止)'
+    ? (selectedBatchCount > 1 ? `🛑 连抽 ${selectedBatchCount} 张 4K 中 (点击停止)` : '🛑 生成 4K 图中 (点击停止)')
     : (isAvMode
       ? '🛑 生成数字人中 (点击停止)'
       : (isRef2Mode
@@ -13745,10 +15450,11 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
   setVideoBtnRunningState(true, runningBtnText);
   pWrap.style.display = 'block';
   pBar.style.width = '8%';
+  const imgBatchSuffix = selectedBatchCount > 1 ? `（连抽 ${selectedBatchCount} 张）` : '';
   st.innerText = isImgMode
     ? (autoDirRes.applied
-        ? `🎬 [自动人像导演] 已匹配「${autoDirRes.label}」扩写，正在 6 步极速生成 4K 大图...`
-        : '⏳ 已提交至 MiniMax-H3-Image (33B · Heretic无审查) 引擎，正在进行 6 步极速扩散采样...')
+        ? `🎬 [自动人像导演] 已匹配「${autoDirRes.label}」扩写，正在 6 步极速生成 4K 大图${imgBatchSuffix}...`
+        : `⏳ 已提交至 MiniMax-H3-Image (33B · Heretic无审查) 引擎${imgBatchSuffix}，正在进行 6 步极速扩散采样...`)
     : (isAvMode
       ? '⏳ 已提交至 LongCat-Video-Avatar-1.6 引擎，正在分离人声并提取 Whisper-v3 唇形特征...'
       : (isRef2Mode
@@ -13782,6 +15488,11 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
       st.innerText = '❌ ' + (d.error || '启动失败（请确认模型服务已就绪）');
       st.style.color = '#ef4444';
       setVideoBtnRunningState(false);
+      if (window._ref2vaLongSplitActive && typeof window._ref2vaLongSplitNotify === 'function') {
+        window._ref2vaLongSplitNotify(false, [], d.error || '提交失败', false);
+      } else if (typeof window._r2abNotifyJobDone === 'function') {
+        window._r2abNotifyJobDone(false, d.error || '提交失败', false);
+      }
       return;
     }
     if (d.auto_switching) {
@@ -13813,6 +15524,11 @@ async function startVideoGenerate(forceTarget = '', forceInterruptLlm = false) {
     st.innerText = '❌ 请求异常: ' + e;
     st.style.color = '#ef4444';
     setVideoBtnRunningState(false);
+    if (window._ref2vaLongSplitActive && typeof window._ref2vaLongSplitNotify === 'function') {
+      window._ref2vaLongSplitNotify(false, [], String(e || '请求异常'), false);
+    } else if (typeof window._r2abNotifyJobDone === 'function') {
+      window._r2abNotifyJobDone(false, String(e || '请求异常'), false);
+    }
   }
 }
 
@@ -13840,7 +15556,298 @@ function _autoMatchRef2vaVideoRes(vw, vh) {
   }
   if (target && cur !== target && Array.from(resSel.options).some(o => o.value === target)) {
     resSel.value = target;
+    window._userManualResOverride = false;
+    window._videoResWasAutoSet = false;
+    if (typeof _setAutoResMatchBadge === 'function') _setAutoResMatchBadge('');
     showGlobalCopyToast(`📐 已按源视频画幅 (${vw}×${vh}) 自动匹配输出分辨率为 ${target}`);
+  }
+}
+
+function _getCurrentRef2vaLongSegments() {
+  if (!ref2vaSrcVideoB64) return [];
+  const sv = document.getElementById('ref2vaSrcVideoPreview');
+  const baseDur = (sv && isFinite(sv.duration) && sv.duration > 0) ? sv.duration : 0;
+  if (baseDur <= 10.5) return [];
+  const sRaw = parseFloat((document.getElementById('inpRef2vaStartSec') || {}).value || '0') || 0;
+  const eRaw = parseFloat((document.getElementById('inpRef2vaEndSec') || {}).value || '0') || 0;
+  const effStart = Math.max(0, Math.min(sRaw, Math.max(0, baseDur - 1.5)));
+  const effEnd = (eRaw > effStart + 0.5) ? Math.min(eRaw, baseDur) : baseDur;
+  const span = effEnd - effStart;
+  if (span <= 10.5) return [];
+  const MAX_SEG = 10.08;
+  const segCount = Math.min(6, Math.max(2, Math.ceil(span / MAX_SEG)));
+  const segDur = span / segCount;
+  const segs = [];
+  for (let i = 0; i < segCount; i++) {
+    const st = Number((effStart + i * segDur).toFixed(2));
+    const ed = Number((i === segCount - 1 ? effEnd : (effStart + (i + 1) * segDur)).toFixed(2));
+    segs.push({idx: i, total: segCount, start: st, end: ed, dur: Number((ed - st).toFixed(2))});
+  }
+  return segs;
+}
+
+function _updateRef2vaLongSplitUI() {
+  const row = document.getElementById('ref2vaLongSplitRow');
+  const lbl = document.getElementById('ref2vaLongSplitLabel');
+  const chk = document.getElementById('chkRef2vaAutoLongSplit');
+  if (!row) return;
+  const segs = _getCurrentRef2vaLongSegments();
+  if (segs.length < 2) {
+    row.style.display = 'none';
+    return;
+  }
+  row.style.display = 'flex';
+  const totalSpan = Number((segs[segs.length - 1].end - segs[0].start).toFixed(1));
+  const rangeStr = segs.map(s => `${s.start.toFixed(1)}~${s.end.toFixed(1)}s`).join(' + ');
+  if (lbl) {
+    if (chk && chk.checked) {
+      lbl.innerText = `🎬 长视频自动分段拼接（${totalSpan}s → 自动拆 ${segs.length} 段：${rangeStr}，逐段生成后无缝拼回完整原声）`;
+      lbl.style.color = '#a7f3d0';
+    } else {
+      lbl.innerText = `🎬 检测到 ${totalSpan}s 长视频（未勾选分段：仅生成前 10 秒；勾选即可自动拆 ${segs.length} 段拼回全片）`;
+      lbl.style.color = '#fde68a';
+    }
+  }
+}
+
+window._ref2vaLongSplitActive = false;
+window._ref2vaLongSplitInside = false;
+window._ref2vaLongSplitSuppressPost = false;
+window._ref2vaLongSplitStopReq = false;
+window._ref2vaLongSplitResolver = null;
+
+window._ref2vaLongSplitNotify = function(ok, files = [], errMsg = '', isCancel = false) {
+  if (!window._ref2vaLongSplitActive) return;
+  if (typeof window._ref2vaLongSplitResolver === 'function') {
+    const fn = window._ref2vaLongSplitResolver;
+    window._ref2vaLongSplitResolver = null;
+    fn({ok: Boolean(ok), files: Array.isArray(files) ? files : [], error: String(errMsg || ''), isCancel: Boolean(isCancel)});
+  }
+};
+
+function _setRef2vaLongSplitBanner(show, text = '', pct = 5) {
+  const b = document.getElementById('ref2vaLongSplitBanner');
+  const t = document.getElementById('ref2vaLongSplitLiveTxt');
+  const bar = document.getElementById('ref2vaLongSplitBar');
+  if (b) b.style.display = show ? 'flex' : 'none';
+  if (t && text) t.innerText = text;
+  if (bar) bar.style.width = `${Math.max(4, Math.min(100, Math.round(pct)))}%`;
+}
+
+async function stopRef2vaLongSplitRun() {
+  if (!window._ref2vaLongSplitActive) return;
+  window._ref2vaLongSplitStopReq = true;
+  _setRef2vaLongSplitBanner(true, '🛑 正在停止长视频分段任务...', 0);
+  if (typeof stopActiveVideoTask === 'function') {
+    try { await stopActiveVideoTask('video'); } catch (e) {}
+  }
+  window._ref2vaLongSplitNotify(false, [], '已手动停止长视频分段任务', true);
+}
+
+async function startRef2vaLongSplitRun(segs, forceInterruptLlm = false) {
+  if (!Array.isArray(segs) || segs.length < 2) return;
+  const stEl = document.getElementById('videoGenStatus');
+  const sInp = document.getElementById('inpRef2vaStartSec');
+  const eInp = document.getElementById('inpRef2vaEndSec');
+  const seedInp = document.getElementById('videoSeed');
+  const randChk = document.getElementById('videoRandSeed');
+  const guideMode = ((document.getElementById('selRef2vaGuideMode') || {}).value) || 'clay';
+  const smoothness = ((document.getElementById('selRef2vaSmoothness') || {}).value) || 'balanced';
+  const cropMode = ((document.getElementById('selRef2vaCropMode') || {}).value) || 'none';
+  if (typeof syncRef2vaBgmMode === 'function') syncRef2vaBgmMode(true);
+  const wantMuxBgm = Boolean((document.getElementById('chkRef2vaMuxOrigBgm') || {}).checked);
+  const wantAutoSr = Boolean((document.getElementById('autoUpscale2kChk') || {}).checked);
+
+  const origStartVal = sInp ? sInp.value : '0';
+  const origEndVal = eInp ? eInp.value : '0';
+  const origSeedVal = seedInp ? seedInp.value : '42';
+  const origRandChecked = randChk ? randChk.checked : true;
+  const origGuideName = ref2vaGuideVideoName || '';
+  const origGuideMode = ref2vaGuideModeUsed || '';
+  const gvEl = document.getElementById('ref2vaGuideVideoPreview');
+  const origGuideDur = (gvEl && isFinite(gvEl.duration) && gvEl.duration > 0) ? gvEl.duration : 0;
+
+  // 锁定全段统一随机种子，确保分段拼接前后人物光影、肤色与背景质感高度连贯
+  const sharedSeed = origRandChecked
+    ? String(Math.floor(100000 + Math.random() * 899999999))
+    : (origSeedVal || '42');
+
+  window._ref2vaLongSplitActive = true;
+  window._ref2vaLongSplitStopReq = false;
+  window._ref2vaLongSplitSuppressPost = true;
+  const segOutFiles = [];
+  let stitchedFile = '';
+  let finalErr = '';
+  let wasCancelled = false;
+
+  try {
+    if (seedInp) seedInp.value = sharedSeed;
+    if (randChk) randChk.checked = false;
+
+    for (let i = 0; i < segs.length; i++) {
+      if (window._ref2vaLongSplitStopReq) { wasCancelled = true; break; }
+      const seg = segs[i];
+      const basePct = (i / segs.length) * 90;
+      const segTag = `第 ${i + 1}/${segs.length} 段 (${seg.start.toFixed(1)}~${seg.end.toFixed(1)}s)`;
+
+      // 1. 按本段时间区间生成（或复用首段）白模/深度/骨骼引导视频
+      if (guideMode !== 'raw') {
+        const canReuseSeg0 = (
+          i === 0 && origGuideName && origGuideMode === guideMode
+          && seg.start < 0.05 && origGuideDur > 0 && Math.abs(origGuideDur - seg.dur) <= 0.45
+        );
+        if (canReuseSeg0) {
+          ref2vaGuideVideoName = origGuideName;
+          ref2vaGuideModeUsed = origGuideMode;
+        } else {
+          _setRef2vaLongSplitBanner(true, `🎬 [${segTag}] 正在云端提取白模/深度引导视频...`, basePct + 3);
+          if (stEl) { stEl.innerText = `🎬 [长视频分段 · ${segTag}] 正在提取白模/深度引导...`; stEl.style.color = '#c084fc'; }
+          const rG = await fetch('/api/guide_preprocess', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              video_b64: ref2vaSrcVideoB64,
+              mode: guideMode,
+              start_sec: seg.start,
+              end_sec: seg.end,
+              smoothness,
+              crop_mode: cropMode,
+              max_short_edge: 512,
+            }),
+          });
+          const dG = await rG.json();
+          if (!dG || !dG.ok || !dG.filename) {
+            throw new Error(`${segTag} 白模预处理失败: ${(dG && dG.error) || '未知错误'}`);
+          }
+          ref2vaGuideVideoName = dG.filename;
+          ref2vaGuideModeUsed = guideMode;
+        }
+      } else {
+        ref2vaGuideVideoName = '';
+        ref2vaGuideModeUsed = '';
+      }
+      if (sInp) sInp.value = String(seg.start);
+      if (eInp) eInp.value = String(seg.end);
+
+      if (window._ref2vaLongSplitStopReq) { wasCancelled = true; break; }
+
+      // 2. 提交本段 Ref2VA 推理并等待本段完成
+      _setRef2vaLongSplitBanner(true, `🎬 [${segTag}] 正在扩散生成中 (Seed ${sharedSeed})...`, basePct + 12);
+      const waitSeg = new Promise(resolve => { window._ref2vaLongSplitResolver = resolve; });
+      window._ref2vaLongSplitInside = true;
+      try {
+        await startVideoGenerate(null, forceInterruptLlm);
+      } finally {
+        window._ref2vaLongSplitInside = false;
+      }
+      const resSeg = await waitSeg;
+      if (window._ref2vaLongSplitStopReq || resSeg.isCancel) {
+        wasCancelled = true;
+        break;
+      }
+      if (!resSeg.ok || !resSeg.files.length) {
+        throw new Error(`${segTag} 生成失败: ${resSeg.error || '未输出视频'}`);
+      }
+      segOutFiles.push(resSeg.files[resSeg.files.length - 1]);
+      _setRef2vaLongSplitBanner(true, `✅ [${segTag}] 已完成，准备衔接下一段...`, ((i + 1) / segs.length) * 90);
+    }
+
+    // 3. 全部段完成后调用后端无痕拼接 + 连续原声 BGM 合成
+    if (!wasCancelled && segOutFiles.length === segs.length) {
+      _setRef2vaLongSplitBanner(true, `🧵 正在无缝拼接 ${segOutFiles.length} 段成片并回贴完整原声 BGM...`, 94);
+      if (stEl) { stEl.innerText = `🧵 正在无缝拼接 ${segOutFiles.length} 段长视频并回贴完整原声 BGM...`; stEl.style.color = '#34d399'; }
+      const rSt = await fetch('/api/ref2va_stitch_segments', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          files: segOutFiles,
+          source_video_b64: ref2vaSrcVideoB64,
+          start_sec: segs[0].start,
+          mux_orig_bgm: wantMuxBgm,
+        }),
+      });
+      const dSt = await rSt.json();
+      if (!dSt || !dSt.ok || !dSt.filename) {
+        throw new Error((dSt && dSt.error) || '拼接接口返回失败');
+      }
+      stitchedFile = dSt.filename;
+      await loadLocalVideoHistory(true);
+      playHistoryVideo(stitchedFile);
+      const okMsg = dSt.message || `🎬 已无缝拼接 ${segOutFiles.length} 段完整视频 (${stitchedFile})`;
+      if (stEl) { stEl.innerText = okMsg; stEl.style.color = '#10b981'; }
+      showGlobalCopyToast(okMsg);
+    }
+  } catch (e) {
+    finalErr = String(e && e.message ? e.message : e);
+    if (stEl) { stEl.innerText = '❌ 长视频自动分段失败: ' + finalErr; stEl.style.color = '#ef4444'; }
+    showGlobalCopyToast('❌ 长视频分段失败: ' + finalErr);
+  } finally {
+    window._ref2vaLongSplitActive = false;
+    window._ref2vaLongSplitInside = false;
+    window._ref2vaLongSplitSuppressPost = false;
+    window._ref2vaLongSplitResolver = null;
+    _setRef2vaLongSplitBanner(false);
+    if (sInp) sInp.value = origStartVal;
+    if (eInp) eInp.value = origEndVal;
+    if (seedInp) seedInp.value = origSeedVal;
+    if (randChk) randChk.checked = origRandChecked;
+    ref2vaGuideVideoName = origGuideName;
+    ref2vaGuideModeUsed = origGuideMode;
+    setVideoBtnRunningState(false);
+    _updateRef2vaLongSplitUI();
+  }
+
+  // 4. 若勾选了自动 2K 超分，统一对拼接好的完整长视频执行一次 ReCaVSR 2K 超分
+  let queuedSr = false;
+  if (stitchedFile && wantAutoSr) {
+    const presetVal = ((document.getElementById('upscalePresetSelect') || {}).value) || '2k';
+    autoUpscaledBatchKeys.add(stitchedFile);
+    enqueueUpscaleVideos([stitchedFile], presetVal);
+    queuedSr = true;
+  }
+
+  // 5. 若是从「06 自动挂机」调起的，通知挂机引擎本条长视频已完成或等待 2K 超分
+  if (typeof _r2abState !== 'undefined' && _r2abState.running) {
+    if (stitchedFile) {
+      if (queuedSr || upscalePollTimer || autoUpscaleQueue.length > 0) {
+        _r2abState.waitingUpscale = true;
+        _r2abSyncUiStatus('等待完整长视频 2K 超分完成后进入下一条...');
+      } else if (typeof window._r2abNotifyJobDone === 'function') {
+        window._r2abNotifyJobDone(true, '', false);
+      }
+    } else if (typeof window._r2abNotifyJobDone === 'function') {
+      window._r2abNotifyJobDone(false, finalErr || '长视频分段中止', wasCancelled);
+    }
+  }
+}
+
+function _syncRef2vaAutoDurationUI(durSec = 0, rawFrames = 0) {
+  _updateRef2vaLongSplitUI();
+  if (currentMiniMaxMode !== 'ref2va') return;
+  const chk = document.getElementById('chkRef2vaMatchDur');
+  if (!chk || !chk.checked) return;
+  let estFrames = Number(rawFrames || 0);
+  if (estFrames <= 0) {
+    let baseDur = Number(durSec || 0);
+    if (!isFinite(baseDur) || baseDur <= 0) {
+      const gv = document.getElementById('ref2vaGuideVideoPreview');
+      const sv = document.getElementById('ref2vaSrcVideoPreview');
+      if (gv && gv.style.display !== 'none' && isFinite(gv.duration) && gv.duration > 0) baseDur = gv.duration;
+      else if (sv && sv.style.display !== 'none' && isFinite(sv.duration) && sv.duration > 0) baseDur = sv.duration;
+    }
+    if (!isFinite(baseDur) || baseDur <= 0) return;
+    const sSec = parseFloat((document.getElementById('inpRef2vaStartSec') || {}).value || '0') || 0;
+    const eSec = parseFloat((document.getElementById('inpRef2vaEndSec') || {}).value || '0') || 0;
+    const effDur = (eSec > sSec) ? Math.max(0.5, Math.min(baseDur, eSec) - sSec) : Math.max(0.5, baseDur - sSec);
+    estFrames = Math.round(Math.min(10.125, effDur) * 24);
+  }
+  const nStep = Math.max(5, Math.round((estFrames - 5) / 17.0));
+  const snapped = Math.min(243, Math.max(90, 17 * nStep + 5));
+  const slider = document.getElementById('videoFrames');
+  if (slider) slider.value = String(snapped);
+  const autoSec = Number((snapped / 24.0).toFixed(1));
+  if (typeof onFramesSliderChange === 'function') {
+    onFramesSliderChange(snapped, true, autoSec);
   }
 }
 
@@ -13851,19 +15858,25 @@ function _setRef2vaVideoBlobPreview(blobOrDataUrl, labelText, opts = {}) {
   const skipAutoRes = Boolean(opts && opts.skipAutoRes);
   const skipSave = Boolean(opts && opts.skipSave);
   if (v) {
-    v.src = blobOrDataUrl;
-    v.style.display = 'block';
-    v.onloadedmetadata = () => {
+    const _onSrcMetaReady = () => {
       if (meta) {
         const dur = isFinite(v.duration) ? v.duration.toFixed(1) + 's' : '';
         const dim = (v.videoWidth && v.videoHeight) ? `${v.videoWidth}×${v.videoHeight}` : '';
         meta.innerText = [labelText || ref2vaSrcVideoName || '已加载', dim, dur].filter(Boolean).join(' · ');
+      }
+      if (isFinite(v.duration) && v.duration > 0) {
+        _syncRef2vaAutoDurationUI(v.duration, 0);
+        if (typeof _updateRef2vaLongSplitUI === 'function') _updateRef2vaLongSplitUI();
       }
       if (!skipAutoRes) {
         _autoMatchRef2vaVideoRes(v.videoWidth, v.videoHeight);
         if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
       }
     };
+    v.onloadedmetadata = _onSrcMetaReady;
+    v.src = blobOrDataUrl;
+    v.style.display = 'block';
+    if (v.readyState >= 1) _onSrcMetaReady();
   }
   if (emp) emp.style.display = 'none';
   if (meta && labelText) meta.innerText = labelText;
@@ -13895,6 +15908,7 @@ function handleRef2vaVideoFileObj(file) {
 
 function onRef2vaVideoFileSelect(inputEl) {
   const file = inputEl && inputEl.files && inputEl.files[0];
+  if (inputEl) inputEl.value = '';
   handleRef2vaVideoFileObj(file);
 }
 
@@ -13982,6 +15996,7 @@ function clearRef2vaVideo() {
   if (v) { v.pause(); v.src = ''; v.style.display = 'none'; }
   if (emp) emp.style.display = 'block';
   if (meta) meta.innerText = '未选择视频';
+  if (typeof _updateRef2vaLongSplitUI === 'function') _updateRef2vaLongSplitUI();
   if (typeof saveLocalStudioDraftImmediate === 'function') saveLocalStudioDraftImmediate();
 }
 
@@ -13994,6 +16009,7 @@ function handleRef2vaImgFileObj(idx, file) {
 
 function onRef2vaImgFileChange(idx, inputEl) {
   const file = inputEl && inputEl.files && inputEl.files[0];
+  if (inputEl) inputEl.value = '';
   handleRef2vaImgFileObj(idx, file);
 }
 
@@ -14011,7 +16027,71 @@ function setRef2vaImgSlot(idx, dataUrl, opts = {}) {
   }
   if (!(opts && opts.skipSave)) {
     if (typeof _idbPutMedia === 'function') _idbPutMedia('ref2va_pic_' + idx, dataUrl || '');
+    if (typeof _maybeAutoRefreshRef2vaPrompt === 'function' && !(opts && opts.skipAutoPrompt)) {
+      _maybeAutoRefreshRef2vaPrompt();
+    }
     if (typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+  }
+}
+
+function toggleRef2vaClayTweaks() {
+  const dr = document.getElementById('ref2vaClayTweaksDrawer');
+  if (!dr) return;
+  const isOpen = dr.style.display !== 'none';
+  dr.style.display = isOpen ? 'none' : 'grid';
+  _syncRef2vaClayTweaksBadge();
+}
+
+function _syncRef2vaClayTweaksBadge() {
+  const btn = document.getElementById('btnToggleRef2vaClayTweaks');
+  const dr = document.getElementById('ref2vaClayTweaksDrawer');
+  if (!btn) return;
+  const sm = (document.getElementById('selRef2vaSmoothness') || {}).value || 'balanced';
+  const cr = (document.getElementById('selRef2vaCropMode') || {}).value || 'none';
+  const fr = (document.getElementById('selRef2vaFreedom') || {}).value || 'strict';
+  const bp = (document.getElementById('selRef2vaBodyProportion') || {}).value || 'lock_video';
+  const changed = (sm !== 'balanced' || cr !== 'none' || fr !== 'strict' || bp !== 'lock_video');
+  const open = dr && dr.style.display !== 'none';
+  btn.innerText = `⚙️ 微调${changed ? '•' : ''} ${open ? '▴' : '▾'}`;
+  btn.style.borderColor = changed ? '#a855f7' : '#475569';
+  btn.style.color = changed ? '#e9d5ff' : '#cbd5e1';
+}
+
+function syncRef2vaBgmMode(silent = false) {
+  const sel = document.getElementById('selRef2vaBgmMode');
+  const chkKeep = document.getElementById('chkRef2vaKeepAudio');
+  const chkMux = document.getElementById('chkRef2vaMuxOrigBgm');
+  if (!sel) return;
+  const v = sel.value || 'mux_only';
+  if (chkKeep) chkKeep.checked = (v === 'keep_and_mux');
+  if (chkMux) chkMux.checked = (v === 'mux_only' || v === 'keep_and_mux');
+  if (!silent && typeof saveLocalStudioDraftDebounced === 'function') saveLocalStudioDraftDebounced();
+}
+
+function _restoreRef2vaBgmSelectFromChecks(savedMode = '') {
+  const sel = document.getElementById('selRef2vaBgmMode');
+  const chkKeep = document.getElementById('chkRef2vaKeepAudio');
+  const chkMux = document.getElementById('chkRef2vaMuxOrigBgm');
+  if (!sel) return;
+  if (savedMode && ['mux_only', 'keep_and_mux', 'none'].includes(savedMode)) {
+    sel.value = savedMode;
+  } else {
+    const keep = Boolean(chkKeep && chkKeep.checked);
+    const mux = chkMux ? Boolean(chkMux.checked) : true;
+    sel.value = keep ? 'keep_and_mux' : (mux ? 'mux_only' : 'none');
+  }
+  syncRef2vaBgmMode(true);
+}
+
+function _maybeAutoRefreshRef2vaPrompt() {
+  if (currentMiniMaxMode !== 'ref2va') return;
+  if (_restoringUiState) return;
+  const pEl = document.getElementById('videoPrompt');
+  if (!pEl) return;
+  const curTxt = pEl.value.trim();
+  if (!curTxt || window._ref2vaPromptWasAuto) {
+    const kind = ((document.getElementById('selRef2vaPromptTemplate') || {}).value) || 'clay_swap';
+    applyRef2vaPromptTemplate(kind, true);
   }
 }
 
@@ -14095,6 +16175,8 @@ async function runRef2vaGuidePreprocess() {
       st.style.color = '#6ee7b7';
       st.innerText = `✅ 已生成「${modeLabels[mode] || mode}」(${d.width}×${d.height} · ${d.num_frames}帧 · ${d.duration_sec}s · 耗时 ${d.elapsed_s}s${d.has_audio ? ' · 含原音轨' : ''})，点「💾 存白模库」可永久复用！`;
     }
+    _syncRef2vaAutoDurationUI(Number(d.duration_sec || 0), Number(d.num_frames || 0));
+    if (typeof _maybeAutoRefreshRef2vaPrompt === 'function') _maybeAutoRefreshRef2vaPrompt();
   } catch (e) {
     if (st) { st.style.color = '#fca5a5'; st.innerText = '❌ 预处理请求异常: ' + e; }
   } finally {
@@ -14163,6 +16245,7 @@ function _getRef2vaSlotContext() {
   const hasRefVid = Boolean(ref2vaGuideVideoName || ref2vaSrcVideoB64);
   const guideMode = ref2vaGuideVideoName ? (ref2vaGuideModeUsed || 'clay') : (ref2vaSrcVideoB64 ? 'raw_or_clay' : 'none');
   const freedom = (document.getElementById('selRef2vaFreedom') || {}).value || 'strict';
+  const bodyProp = (document.getElementById('selRef2vaBodyProportion') || {}).value || 'lock_video';
   const resVal = (document.getElementById('videoRes') || {}).value || '480x832';
   const [rw, rh] = resVal.split('x').map(n => parseInt(n, 10) || 0);
   const aspectHint = (rh > rw) ? '竖屏 9:16' : (rw > rh ? '横屏 16:9' : '1:1 方形');
@@ -14174,15 +16257,15 @@ function _getRef2vaSlotContext() {
     hasP1, hasP2, hasP3, hasP4,
     activePics, picTagOf,
     p1: picTagOf(0), p2: picTagOf(1), p3: picTagOf(2), p4: picTagOf(3),
-    hasRefVid, guideMode, freedom, aspectHint, keepOrMuxBgm,
+    hasRefVid, guideMode, freedom, bodyProp, aspectHint, keepOrMuxBgm,
   };
 }
 
 function _buildRef2vaSmartPrompt(kind, ctx) {
-  const { hasP1, hasP2, hasP3, hasP4, p1, p2, p3, p4, hasRefVid, guideMode, freedom, aspectHint } = ctx;
+  const { hasP1, hasP2, hasP3, hasP4, p1, p2, p3, p4, hasRefVid, guideMode, freedom, bodyProp, aspectHint } = ctx;
   const strictTxt = freedom === 'natural'
-    ? '自然流畅跟随 <Video 1> 的核心动作轨迹与节奏（允许细微自然肢体律动）'
-    : '严格逐帧复刻 <Video 1> 的动作顺序、肢体幅度、停顿节拍与运镜调度，不抢拍、不镜像、不漏动作';
+    ? '自然流畅跟随 <Video 1> 的核心动作轨迹与节奏（允许细微自然肢体律动，但严格保持 <Video 1> 的身高比例、头身比与四肢长度不压缩不变形）'
+    : '严格逐帧复刻 <Video 1> 的动作顺序、肢体幅度、身高轮廓、停顿节拍与运镜调度，不抢拍、不镜像、不漏动作';
   const guideDescMap = {
     clay: '<Video 1> 的 3D 素白模动作轨迹与镜头调度',
     subject_depth: '<Video 1> 的主体 3D 深度剪影与连续动作轨迹',
@@ -14193,16 +16276,29 @@ function _buildRef2vaSmartPrompt(kind, ctx) {
   };
   const guideDesc = guideDescMap[guideMode] || guideDescMap.raw_or_clay;
 
+  // 核心防变形：隔离 <Picture 2> 人台/平铺服装图的矮短身材比例，并按用户设定锁定真实高挑头身比
+  const outfitAntiSquish = `（仅提取 ${p2} 的服装款式、剪裁、面料纹理与花纹细节并自适应贴合主角真实体型，严禁照搬 ${p2} 展示图/人台/平铺图的矮小身高、短腿或压缩变形比例）`;
+  let statureLockTxt = '';
+  if (bodyProp === 'tall_slender') {
+    statureLockTxt = '；人物保持 175cm+ 高挑修长的真实 8 头身比例（小头窄肩、腰线自然修长、双腿纤直修长，严禁压矮、不五五分、不大头短腿）';
+  } else if (bodyProp === 'model_slim') {
+    statureLockTxt = '；人物保持纤细高挑的超模身材比例（约 8~8.5 头身，四肢修长优雅、肩颈利落、双腿修长，严禁压矮显胖或头部比例偏大）';
+  } else if (hasP2) {
+    statureLockTxt = hasRefVid
+      ? '；人物真实身高、修长四肢与头身比严格锁定 <Video 1> 原始人体修长轮廓比例（约 7.5~8 头身，严禁被服装参考图压矮、压缩腰腿或出现大头短腿变形）'
+      : '；人物保持真实高挑修长的 7.5~8 头身自然人体比例（严禁被服装参考图压矮或出现大头短腿变形）';
+  }
+
   // 核心防冲突：有 <Picture 2> 服装槽时，明确声明 <Picture 1> 仅取五官发型，不沿用原服装与背景
   let charOutfitTxt = '';
   if (hasP1 && hasP2) {
-    charOutfitTxt = `主角严格锁定 ${p1} 的面部五官、发型、肤色与气质身份（仅取 ${p1} 人像特征，不沿用其原服装与背景），身穿 ${p2} 的完整服装穿搭与配饰`;
+    charOutfitTxt = `主角严格锁定 ${p1} 的面部五官、发型、肤色与气质身份（仅取 ${p1} 人像特征，不沿用其原服装与背景），身穿 ${p2} 的完整服装穿搭与配饰${outfitAntiSquish}${statureLockTxt}`;
   } else if (hasP1) {
-    charOutfitTxt = `主角完整替换为 ${p1} 中的真实人物（严格保留 ${p1} 的面部五官、发型、肤色与整套服装穿搭，不沿用其原始姿势与背景）`;
+    charOutfitTxt = `主角完整替换为 ${p1} 中的真实人物（严格保留 ${p1} 的面部五官、发型、肤色与整套服装穿搭，不沿用其原始姿势与背景）${statureLockTxt}`;
   } else if (hasP2) {
-    charOutfitTxt = `真实写实人物，身穿 ${p2} 中的完整服装穿搭与配饰`;
+    charOutfitTxt = `真实写实人物，身穿 ${p2} 中的完整服装穿搭与配饰${outfitAntiSquish}${statureLockTxt}`;
   } else {
-    charOutfitTxt = `主角替换为 ${p1} 中的真实人物（100% 保持面部五官与发型特征）`;
+    charOutfitTxt = `主角替换为 ${p1} 中的真实人物（100% 保持面部五官与发型特征）${statureLockTxt}`;
   }
   const propTxt = hasP4 ? `，并自然融入 ${p4} 中的道具/视觉元素细节` : '';
 
@@ -14274,30 +16370,35 @@ function _buildRef2vaSmartPrompt(kind, ctx) {
   return txt;
 }
 
-function applyRef2vaPromptTemplate(kind) {
+function applyRef2vaPromptTemplate(kind, silent = false) {
   const pEl = document.getElementById('videoPrompt');
   const sEl = document.getElementById('videoSoundPrompt');
   if (!pEl) return;
+  const tplSel = document.getElementById('selRef2vaPromptTemplate');
+  if (tplSel && kind && Array.from(tplSel.options || []).some(o => o.value === kind)) {
+    tplSel.value = kind;
+  }
   const ctx = _getRef2vaSlotContext();
-  if (pEl.value.trim()) {
+  if (!silent && pEl.value.trim()) {
     _pushRef2vaPromptUndo(pEl.value, sEl ? sEl.value : '');
   }
-  const txt = _buildRef2vaSmartPrompt(kind, ctx);
+  const txt = _buildRef2vaSmartPrompt(kind || 'clay_swap', ctx);
   pEl.value = txt;
+  window._ref2vaPromptWasAuto = true;
   if (typeof saveLocalStudioDraftImmediate === 'function') saveLocalStudioDraftImmediate();
 
   const slotSummary = [
     ctx.hasRefVid ? '<Video 1>' : null,
     ctx.hasP1 ? `${ctx.p1}主角` : null,
-    ctx.hasP2 ? `${ctx.p2}服装(已隔离图1原衣)` : null,
+    ctx.hasP2 ? `${ctx.p2}服装(已隔离图1原衣与P2人台比例·防压矮)` : null,
     ctx.hasP3 ? `${ctx.p3}场景` : null,
     ctx.hasP4 ? `${ctx.p4}道具` : null,
   ].filter(Boolean).join(' + ');
   const hintMsg = slotSummary
     ? `✨ 已按当前槽位防冲突编排：${slotSummary}`
-    : '✨ 已生成模板（上传 <Picture 1~4> 后再点一次会自动按实际槽位精准编号）';
+    : '✨ 已生成模板（上传 <Picture 1~4> 后会自动按实际槽位精准编号）';
   _setRef2vaAssistHint(hintMsg, 'ok');
-  showGlobalCopyToast(hintMsg);
+  if (!silent) showGlobalCopyToast(hintMsg);
 }
 
 // ==================== Level 2: 外站提示词 (Wan3 / RunningHub / 可灵 / 𝕏) 一键转 H3 规范 ====================
@@ -14918,6 +17019,455 @@ async function _runCurrentRef2vaBatchItem() {
   }
 }
 
+// ==================== 06 · 白模动作自动批量挂机引擎 (01 同款 · 绝不自动关机) ====================
+const _r2abState = {
+  running: false,
+  paused: false,
+  stopRequested: false,
+  total: 0,
+  cursor: 0,
+  produced: 0,
+  failed: 0,
+  consecFail: 0,
+  multiFaces: [],
+  multiScenes: [],
+  queue: [],
+  logs: [],
+  resolver: null,
+  waitingUpscale: false,
+  autoPromptRefresh: true,
+};
+
+function _r2abLog(msg) {
+  const ts = new Date().toTimeString().slice(0, 8);
+  _r2abState.logs.push(`[${ts}] ${msg}`);
+  if (_r2abState.logs.length > 60) _r2abState.logs = _r2abState.logs.slice(-60);
+  const el = document.getElementById('r2abRunLog');
+  if (el) {
+    el.style.display = 'block';
+    el.textContent = _r2abState.logs.join('\n');
+    el.scrollTop = el.scrollHeight;
+  }
+}
+
+function _r2abSyncUiStatus(subText = '') {
+  const btn = document.getElementById('btnOpenRef2vaAutoBatch');
+  const banner = document.getElementById('ref2vaAutoBatchLiveBanner');
+  const badge = document.getElementById('r2abLiveBadge');
+  const txt = document.getElementById('r2abLiveText');
+  const bar = document.getElementById('r2abLiveBar');
+  const btnP = document.getElementById('btnR2abPause');
+  const mP = document.getElementById('r2abModalPauseBtn');
+  const mS = document.getElementById('r2abModalStopBtn');
+  const mGo = document.getElementById('r2abModalStartBtn');
+
+  const pct = _r2abState.total > 0
+    ? Math.min(100, Math.round((_r2abState.cursor / _r2abState.total) * 100))
+    : 0;
+  if (_r2abState.running) {
+    if (banner) banner.style.display = 'flex';
+    if (badge) badge.innerText = _r2abState.paused ? '⏸️ 白模挂机已暂停' : '🤖 白模挂机运行中';
+    if (txt) {
+      const idxShow = Math.min(_r2abState.total, _r2abState.cursor + 1);
+      txt.innerText = `第 ${idxShow}/${_r2abState.total} 条 · 已成片 ${_r2abState.produced} · 失败 ${_r2abState.failed}${subText ? ' · ' + subText : ''}`;
+    }
+    if (bar) bar.style.width = `${Math.max(4, pct)}%`;
+    const pLbl = _r2abState.paused ? '▶ 继续' : '⏸ 暂停';
+    if (btnP) btnP.innerText = pLbl;
+    if (mP) { mP.style.display = 'inline-flex'; mP.innerText = pLbl; }
+    if (mS) mS.style.display = 'inline-flex';
+    if (mGo) mGo.style.display = 'none';
+    if (btn) btn.innerText = _r2abState.paused ? `⏸ 挂机(${_r2abState.produced}/${_r2abState.total})` : `🤖 挂机中 ${_r2abState.produced}/${_r2abState.total}`;
+  } else {
+    if (banner) banner.style.display = 'none';
+    if (mP) mP.style.display = 'none';
+    if (mS) mS.style.display = 'none';
+    if (mGo) mGo.style.display = 'inline-flex';
+    if (btn) btn.innerText = '🤖 自动挂机';
+  }
+}
+
+function openRef2vaAutoBatchModal() {
+  const m = document.getElementById('ref2vaAutoBatchModal');
+  if (!m) return;
+  const adultChk = document.getElementById('r2abAllowAdult');
+  if (adultChk && !_r2abState.running && !adultChk.dataset.inited) {
+    try {
+      adultChk.checked = (localStorage.getItem('easycolab_posewear_adult') === '1');
+    } catch (e) {}
+    adultChk.dataset.inited = '1';
+  }
+  m.style.display = 'flex';
+  _r2abSyncUiStatus();
+  onRef2vaAutoBatchConfigChange();
+}
+
+function closeRef2vaAutoBatchModal() {
+  const m = document.getElementById('ref2vaAutoBatchModal');
+  if (m) m.style.display = 'none';
+}
+
+function setRef2vaAutoBatchCount(n) {
+  const inp = document.getElementById('r2abTotalCount');
+  if (inp) inp.value = String(n);
+  onRef2vaAutoBatchConfigChange();
+}
+
+function _r2abRenderMultiThumbs(kind) {
+  const list = kind === 'face' ? _r2abState.multiFaces : _r2abState.multiScenes;
+  const cntEl = document.getElementById(kind === 'face' ? 'r2abFaceMultiCount' : 'r2abSceneMultiCount');
+  const boxEl = document.getElementById(kind === 'face' ? 'r2abFaceMultiThumbs' : 'r2abSceneMultiThumbs');
+  if (cntEl) cntEl.innerText = `${list.length} 张`;
+  if (boxEl) {
+    boxEl.innerHTML = list.map((it, idx) => (
+      `<img src="${it.b64}" title="${escapeHtmlAttr(it.name || ('#' + (idx + 1)))}" style="width:36px;height:36px;object-fit:cover;border-radius:5px;border:1px solid #475569;background:#020617;">`
+    )).join('');
+  }
+}
+
+function onRef2vaAutoBatchMultiFiles(kind, inputEl) {
+  const files = Array.from((inputEl && inputEl.files) || []).filter(f => String(f.type || '').startsWith('image/'));
+  if (inputEl) inputEl.value = '';
+  if (!files.length) return;
+  const target = kind === 'face' ? _r2abState.multiFaces : _r2abState.multiScenes;
+  let pending = files.length;
+  files.forEach(f => {
+    const reader = new FileReader();
+    reader.onload = ev => {
+      if (ev && ev.target && ev.target.result) {
+        target.push({name: f.name, b64: String(ev.target.result)});
+      }
+      pending -= 1;
+      if (pending <= 0) {
+        _r2abRenderMultiThumbs(kind);
+        onRef2vaAutoBatchConfigChange();
+      }
+    };
+    reader.readAsDataURL(f);
+  });
+}
+
+function clearRef2vaAutoBatchMultiFiles(kind) {
+  if (kind === 'face') _r2abState.multiFaces = [];
+  else _r2abState.multiScenes = [];
+  _r2abRenderMultiThumbs(kind);
+  onRef2vaAutoBatchConfigChange();
+}
+
+async function onRef2vaAutoBatchConfigChange() {
+  const vSum = document.getElementById('r2abVideoSourceSummary');
+  if (vSum) {
+    if (ref2vaGuideVideoName) {
+      vSum.innerHTML = `🎞️ 已锁定云端白模/深度视频：<b style="color:#6ee7b7;">${escapeHtmlAttr(ref2vaGuideVideoName)}</b>（${ref2vaGuideModeUsed || 'clay'}）`;
+      vSum.style.borderColor = 'rgba(16,185,129,0.55)';
+    } else if (ref2vaSrcVideoB64) {
+      vSum.innerHTML = `🎞️ 已载入源视频：<b style="color:#fde68a;">${escapeHtmlAttr(ref2vaSrcVideoName || '已上传视频')}</b>（建议若是真人视频先点「⚡ 生成预览」转3D白模再挂机）`;
+      vSum.style.borderColor = 'rgba(245,158,11,0.55)';
+    } else {
+      vSum.innerHTML = `⚠️ 当前未加载白模/动作视频：请先在上方选视频或从「🗿 白模库」选一段动作后再启动挂机！`;
+      vSum.style.borderColor = 'rgba(239,68,68,0.55)';
+    }
+  }
+
+  const faceMode = ((document.getElementById('r2abFaceMode') || {}).value) || 'current';
+  const outfitMode = ((document.getElementById('r2abOutfitMode') || {}).value) || 'catalog_random';
+  const outfitCat = ((document.getElementById('r2abOutfitCat') || {}).value) || 'all';
+  const sceneMode = ((document.getElementById('r2abSceneMode') || {}).value) || 'current';
+  const allowAdult = Boolean((document.getElementById('r2abAllowAdult') || {}).checked);
+  const totalCnt = Math.max(1, Math.min(50, parseInt(((document.getElementById('r2abTotalCount') || {}).value) || '5', 10) || 5));
+
+  const fmBox = document.getElementById('r2abFaceMultiBox');
+  const fcBox = document.getElementById('r2abFaceCatalogBox');
+  if (fmBox) fmBox.style.display = faceMode === 'multi_upload' ? 'flex' : 'none';
+  if (fcBox) fcBox.style.display = faceMode === 'catalog_random' ? 'block' : 'none';
+  const ofBox = document.getElementById('r2abOutfitFilterBox');
+  if (ofBox) ofBox.style.display = (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') ? 'flex' : 'none';
+  const smBox = document.getElementById('r2abSceneMultiBox');
+  if (smBox) smBox.style.display = sceneMode === 'multi_upload' ? 'flex' : 'none';
+
+  const fSt = document.getElementById('r2abFaceStatus');
+  if (fSt) {
+    if (faceMode === 'current') {
+      fSt.innerText = ref2vaImgSlots[0] ? '✅ 已锁当前P1' : '⚠️ P1未传';
+      fSt.style.color = ref2vaImgSlots[0] ? '#6ee7b7' : '#fbbf24';
+    } else if (faceMode === 'multi_upload') {
+      fSt.innerText = `📂 ${_r2abState.multiFaces.length} 张`;
+      fSt.style.color = _r2abState.multiFaces.length ? '#6ee7b7' : '#fbbf24';
+    } else {
+      fSt.innerText = '🎲 脸库随机';
+      fSt.style.color = '#c4b5fd';
+    }
+  }
+  const sSt = document.getElementById('r2abSceneStatus');
+  if (sSt) {
+    if (sceneMode === 'current') {
+      sSt.innerText = ref2vaImgSlots[2] ? '✅ 已锁当前P3' : '⚪ 留空';
+      sSt.style.color = ref2vaImgSlots[2] ? '#6ee7b7' : '#94a3b8';
+    } else if (sceneMode === 'multi_upload') {
+      sSt.innerText = `📂 ${_r2abState.multiScenes.length} 张`;
+      sSt.style.color = _r2abState.multiScenes.length ? '#6ee7b7' : '#fbbf24';
+    } else {
+      sSt.innerText = '🚫 不换景';
+      sSt.style.color = '#94a3b8';
+    }
+  }
+
+  document.querySelectorAll('.r2ab-cnt-pill').forEach(b => {
+    const n = parseInt(b.innerText, 10);
+    const act = (n === totalCnt);
+    b.style.borderColor = act ? '#10b981' : '#334155';
+    b.style.background = act ? 'rgba(16,185,129,0.22)' : '#020617';
+    b.style.color = act ? '#6ee7b7' : '#cbd5e1';
+  });
+
+  const curSteps = parseInt(((document.getElementById('videoSteps') || {}).value) || '28', 10) || 28;
+  const curFrames = parseInt(((document.getElementById('videoFrames') || {}).value) || '124', 10) || 124;
+  const spdMode = ((document.getElementById('selRef2vaSpeedMode') || {}).value) || 'balanced';
+  const spdFactor = spdMode === 'fast' ? 0.62 : (spdMode === 'quality' ? 1.0 : 0.78);
+  const perMin = Math.max(1.2, (curSteps / 28.0) * Math.pow(curFrames / 124.0, 1.55) * 2.2 * spdFactor);
+  const autoSr = Boolean((document.getElementById('autoUpscale2kChk') || {}).checked);
+  const totMin = Math.max(1, Math.round(totalCnt * (perMin + (autoSr ? 0.9 : 0.1))));
+  const sumEl = document.getElementById('r2abSummaryLine');
+  if (sumEl) {
+    sumEl.innerHTML = `📊 计划连拍 <b style="color:#6ee7b7;">${totalCnt} 条</b> 白模动作视频（当前规格 ${curFrames}帧 · ${curSteps}步 · 约 ${perMin.toFixed(1)} 分/条，总计约 <b>${totMin} 分钟</b>${autoSr ? '含自动2K超分' : ''} · 连续失败3次自动暂停 · 绝不自动关机）。`;
+  }
+
+  const oPool = document.getElementById('r2abOutfitPool');
+  if (oPool) {
+    if (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') {
+      const tab = outfitMode === 'anime_random' ? 'anime' : 'costume';
+      const items = await _abLoadCatalog(tab);
+      const pool = _abFilterOutfits(items, outfitCat, allowAdult);
+      oPool.innerText = `可用 ${pool.length} 套`;
+      oPool.style.color = pool.length ? '#f9a8d4' : '#ef4444';
+    } else if (outfitMode === 'current') {
+      oPool.innerText = ref2vaImgSlots[1] ? '✅ 已锁当前P2' : '⚪ P2留空';
+      oPool.style.color = ref2vaImgSlots[1] ? '#6ee7b7' : '#94a3b8';
+    } else {
+      oPool.innerText = '留空';
+      oPool.style.color = '#94a3b8';
+    }
+  }
+}
+
+window._r2abNotifyJobDone = function(ok, errMsg = '', isCancel = false) {
+  if (!_r2abState.running) return;
+  _r2abState.waitingUpscale = false;
+  if (typeof _r2abState.resolver === 'function') {
+    const fn = _r2abState.resolver;
+    _r2abState.resolver = null;
+    fn({ok: Boolean(ok), error: String(errMsg || ''), isCancel: Boolean(isCancel)});
+  }
+};
+
+function toggleRef2vaAutoBatchPause() {
+  if (!_r2abState.running) return;
+  _r2abState.paused = !_r2abState.paused;
+  _r2abLog(_r2abState.paused ? '⏸️ 已暂停挂机（当前这条跑完后原地等待）' : '▶️ 已继续自动挂机队列');
+  _r2abSyncUiStatus(_r2abState.paused ? '已暂停，等待继续' : '恢复运行中...');
+}
+
+async function stopRef2vaAutoBatch() {
+  if (!_r2abState.running) return;
+  _r2abState.stopRequested = true;
+  _r2abState.paused = false;
+  _r2abLog('🛑 正在停止 06 白模自动挂机...');
+  if (typeof stopActiveVideoTask === 'function') {
+    try { await stopActiveVideoTask('video'); } catch (e) {}
+  }
+  window._r2abNotifyJobDone(false, '用户手动停止挂机', true);
+  _r2abState.running = false;
+  _r2abSyncUiStatus();
+  showGlobalCopyToast('🛑 已停止 06 白模自动挂机（G4 实例保持在线）');
+}
+
+async function startRef2vaAutoBatchRun() {
+  if (_r2abState.running) {
+    alert('06 白模自动挂机已在运行中！');
+    return;
+  }
+  if (!isMachineUnlocked()) {
+    notifyMachineLocked();
+    return;
+  }
+  if (!ref2vaGuideVideoName && !ref2vaSrcVideoB64) {
+    alert('请先在上方上传动作/白模视频（或从白模库选择一段动作），再开启自动挂机！');
+    return;
+  }
+
+  const faceMode = ((document.getElementById('r2abFaceMode') || {}).value) || 'current';
+  const faceCat = ((document.getElementById('r2abFaceCatalogCat') || {}).value) || 'sec:正脸';
+  const outfitMode = ((document.getElementById('r2abOutfitMode') || {}).value) || 'catalog_random';
+  const outfitCat = ((document.getElementById('r2abOutfitCat') || {}).value) || 'all';
+  const sceneMode = ((document.getElementById('r2abSceneMode') || {}).value) || 'current';
+  const allowAdult = Boolean((document.getElementById('r2abAllowAdult') || {}).checked);
+  const totalCnt = Math.max(1, Math.min(50, parseInt(((document.getElementById('r2abTotalCount') || {}).value) || '5', 10) || 5));
+  const autoPromptRefresh = Boolean((document.getElementById('r2abAutoPromptRefresh') || {}).checked);
+
+  if (faceMode === 'current' && !ref2vaImgSlots[0]) {
+    alert('P1 主角策略选了「固定当前 P1」，但当前 P1 槽为空！请先传图，或切换成多图/脸库随机。');
+    return;
+  }
+  if (faceMode === 'multi_upload' && !_r2abState.multiFaces.length) {
+    alert('P1 主角策略选了「多图轮换」，请先点击「➕ 选多张主角...」！');
+    return;
+  }
+  if (sceneMode === 'multi_upload' && !_r2abState.multiScenes.length) {
+    alert('P3 场景策略选了「多图轮换」，请先点击「➕ 选多张场景...」！');
+    return;
+  }
+
+  let facePool = [];
+  if (faceMode === 'catalog_random') {
+    const allF = await _abLoadCatalog('portrait');
+    facePool = _abShuffle(_abFilterFaces(allF, faceCat));
+    if (!facePool.length) { alert('CC0 脸库加载失败或为空！'); return; }
+  }
+  let outfitPool = [];
+  if (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') {
+    const tab = outfitMode === 'anime_random' ? 'anime' : 'costume';
+    const allO = await _abLoadCatalog(tab);
+    const filt = _abFilterOutfits(allO, outfitCat, allowAdult);
+    outfitPool = outfitMode === 'catalog_seq' ? filt.slice() : _abShuffle(filt);
+    if (!outfitPool.length) { alert('服装库筛选后无可用条目，请放宽分类或勾选 18+！'); return; }
+  }
+
+  const fixedFace = ref2vaImgSlots[0] || '';
+  const fixedOutfit = ref2vaImgSlots[1] || '';
+  const fixedScene = ref2vaImgSlots[2] || '';
+
+  const jobs = [];
+  for (let i = 0; i < totalCnt; i++) {
+    let fSpec = {type: 'fixed', b64: fixedFace, label: '当前P1'};
+    if (faceMode === 'multi_upload') {
+      const it = _r2abState.multiFaces[i % _r2abState.multiFaces.length];
+      fSpec = {type: 'b64', b64: it.b64, label: it.name || `主角#${(i % _r2abState.multiFaces.length) + 1}`};
+    } else if (faceMode === 'catalog_random') {
+      const it = facePool[i % facePool.length];
+      fSpec = {type: 'catalog', item: it, label: it.zh || it.id || `脸#${i + 1}`};
+    }
+
+    let oSpec = {type: 'none', b64: '', label: '不换装'};
+    if (outfitMode === 'current') {
+      oSpec = {type: 'fixed', b64: fixedOutfit, label: fixedOutfit ? '当前P2' : '留空'};
+    } else if (outfitMode === 'catalog_random' || outfitMode === 'catalog_seq' || outfitMode === 'anime_random') {
+      const it = outfitPool[i % outfitPool.length];
+      oSpec = {type: 'catalog', item: it, label: it.zh || it.ti || it.id || `衣#${i + 1}`};
+    }
+
+    let sSpec = {type: 'none', b64: '', label: '不换景'};
+    if (sceneMode === 'current') {
+      sSpec = {type: 'fixed', b64: fixedScene, label: fixedScene ? '当前P3' : '留空'};
+    } else if (sceneMode === 'multi_upload') {
+      const it = _r2abState.multiScenes[i % _r2abState.multiScenes.length];
+      sSpec = {type: 'b64', b64: it.b64, label: it.name || `场景#${(i % _r2abState.multiScenes.length) + 1}`};
+    }
+
+    jobs.push({fSpec, oSpec, sSpec});
+  }
+
+  _r2abState.running = true;
+  _r2abState.paused = false;
+  _r2abState.stopRequested = false;
+  _r2abState.total = jobs.length;
+  _r2abState.cursor = 0;
+  _r2abState.produced = 0;
+  _r2abState.failed = 0;
+  _r2abState.consecFail = 0;
+  _r2abState.queue = jobs;
+  _r2abState.logs = [];
+  _r2abState.waitingUpscale = false;
+  _r2abState.autoPromptRefresh = autoPromptRefresh;
+
+  closeRef2vaAutoBatchModal();
+  _r2abLog(`🚀 启动 06 白模自动挂机：共 ${jobs.length} 条`);
+  _r2abSyncUiStatus('准备第 1 条素材...');
+
+  for (let idx = 0; idx < jobs.length; idx++) {
+    while (_r2abState.paused && !_r2abState.stopRequested) {
+      await new Promise(r => setTimeout(r, 700));
+    }
+    if (_r2abState.stopRequested) break;
+
+    _r2abState.cursor = idx;
+    const job = jobs[idx];
+    const comboDesc = `${job.fSpec.label} + ${job.oSpec.label}${job.sSpec.type !== 'none' ? ' + ' + job.sSpec.label : ''}`;
+    _r2abSyncUiStatus(`装载素材: ${comboDesc}`);
+    _r2abLog(`▶ [${idx + 1}/${jobs.length}] ${comboDesc}`);
+
+    try {
+      let fB64 = job.fSpec.b64 || '';
+      if (job.fSpec.type === 'catalog' && job.fSpec.item) {
+        const it = job.fSpec.item;
+        fB64 = await _abFetchPosewearB64('REF2VA_PIC_0', it.id || '', it.o || it.full || it.i || '', it.zh || '', it.en || '');
+      }
+      let oB64 = job.oSpec.b64 || '';
+      if (job.oSpec.type === 'catalog' && job.oSpec.item) {
+        const it = job.oSpec.item;
+        oB64 = await _abFetchPosewearB64('REF2VA_PIC_1', it.id || '', it.o || it.full || it.i || '', it.zh || it.ti || '', it.en || '');
+      }
+      const sB64 = job.sSpec.b64 || '';
+
+      setRef2vaImgSlot(0, fB64, {skipSave: true, skipAutoPrompt: true});
+      setRef2vaImgSlot(1, oB64, {skipSave: true, skipAutoPrompt: true});
+      setRef2vaImgSlot(2, sB64, {skipSave: true, skipAutoPrompt: true});
+
+      if (_r2abState.autoPromptRefresh) {
+        const kind = ((document.getElementById('selRef2vaPromptTemplate') || {}).value) || 'clay_swap';
+        applyRef2vaPromptTemplate(kind, true);
+      }
+
+      const waitJobPromise = new Promise(resolve => {
+        _r2abState.resolver = resolve;
+      });
+
+      _r2abSyncUiStatus(`生成中: ${comboDesc}`);
+      window._ref2vaBatchInside = true;
+      try {
+        await startVideoGenerate(null, false);
+      } finally {
+        window._ref2vaBatchInside = false;
+      }
+
+      const res = await waitJobPromise;
+      if (_r2abState.stopRequested || res.isCancel) break;
+      if (res.ok) {
+        _r2abState.produced += 1;
+        _r2abState.consecFail = 0;
+        _r2abLog(`✅ [${idx + 1}/${jobs.length}] 完成：${comboDesc}`);
+      } else {
+        _r2abState.failed += 1;
+        _r2abState.consecFail += 1;
+        _r2abLog(`❌ [${idx + 1}/${jobs.length}] 失败：${res.error || '未知错误'}`);
+        if (_r2abState.consecFail >= 3) {
+          _r2abState.paused = true;
+          _r2abLog('⚠️ 连续失败 3 次，已自动暂停挂机保护（G4 保持在线）');
+          _r2abSyncUiStatus('连续失败3次已自动暂停');
+          showGlobalCopyToast('⚠️ 06 白模挂机连续失败 3 次，已自动暂停！');
+        }
+      }
+      _r2abSyncUiStatus(`已完成 ${_r2abState.produced}/${jobs.length}`);
+      if (idx + 1 < jobs.length && !_r2abState.stopRequested) {
+        await new Promise(r => setTimeout(r, 1500));
+      }
+    } catch (e) {
+      _r2abState.failed += 1;
+      _r2abState.consecFail += 1;
+      _r2abLog(`❌ [${idx + 1}/${jobs.length}] 异常：${e}`);
+    }
+  }
+
+  const wasStopped = _r2abState.stopRequested;
+  _r2abState.running = false;
+  _r2abState.paused = false;
+  _r2abState.resolver = null;
+  _r2abState.waitingUpscale = false;
+  _r2abSyncUiStatus();
+  if (!wasStopped) {
+    showGlobalCopyToast(`🎉 06 白模自动挂机全部完成！成功 ${_r2abState.produced} 条 · 失败 ${_r2abState.failed} 条（G4 保持在线）`);
+  }
+}
+
 window._autoShutdownCountdownTimer = null;
 
 function cancelPendingAutoShutdown() {
@@ -15135,27 +17685,56 @@ async function pollVideoStatus() {
       liveVideoPct = null;
       liveVideoBaseMsg = '';
       const isCancel = String(d.error).includes('已手动停止');
+      const rescuedBatch = (Array.isArray(d.completed_videos) && d.completed_videos.length)
+        ? d.completed_videos
+        : (d.latest_video ? [d.latest_video] : []);
+      if (isCancel && rescuedBatch.length > 0) {
+        st.innerText = `✅ 已保留已完成的 ${rescuedBatch.length} 条成片（后续连抽已停止）`;
+        st.style.color = '#10b981';
+        if (tLabel) tLabel.innerText = st.innerText;
+        if (tSpeed) tSpeed.innerText = '已保存已完成成片';
+        if (dState) { dState.innerText = '✅ 已保存部分成片'; dState.style.color = '#10b981'; }
+        setVideoBtnRunningState(false);
+        await _runRef2vaPostPipeline(rescuedBatch);
+        await loadLocalVideoHistory(true);
+        return;
+      }
       st.innerText = isCancel ? d.error : ('❌ ' + d.error);
       st.style.color = isCancel ? '#f59e0b' : '#ef4444';
       if (tLabel) tLabel.innerText = isCancel ? d.error : ('❌ ' + d.error);
       if (tSpeed) tSpeed.innerText = isCancel ? '已手动停止 · 显存已就绪' : '生成中断';
       if (dState) {
-        dState.innerText = isCancel ? '🛑 已手动停止' : '❌ 视频生成中断';
+        const isImgErr = (currentMiniMaxMode === 'image') || /MiniMax-H3-Image|写真|高清图|生图|大图|\.(png|jpe?g|webp)/i.test(d.error || '');
+        dState.innerText = isCancel ? '🛑 已手动停止' : (isImgErr ? '❌ 图片生成中断' : '❌ 视频生成中断');
         dState.style.color = isCancel ? '#f59e0b' : '#ef4444';
       }
       setVideoBtnRunningState(false);
       await loadLocalVideoHistory(false);
+      if (window._ref2vaLongSplitActive && typeof window._ref2vaLongSplitNotify === 'function') {
+        window._ref2vaLongSplitNotify(false, [], d.error || '生成失败', isCancel);
+      } else if (typeof window._r2abNotifyJobDone === 'function') {
+        window._r2abNotifyJobDone(false, d.error || '生成失败', isCancel);
+      }
       return;
     }
     if (d.running) {
       window._videoAckedTailSig = '';
       const isImgMode = currentMiniMaxMode === 'image';
       const isAvMode = currentMiniMaxMode === 'avatar';
-      const runLbl = isImgMode ? '🛑 正在生成 4K 写真大图... (点击停止)' : (isAvMode ? '🛑 正在生成数字人视频... (点击停止)' : '🛑 正在合成有声视频... (点击停止)');
+      const runLbl = isImgMode
+        ? '🛑 正在生成 4K 写真大图... (点击停止)'
+        : (isAvMode ? '🛑 正在生成数字人视频... (点击停止)' : '🛑 正在合成有声视频... (点击停止)');
       setVideoBtnRunningState(true, runLbl);
       if (pWrap) pWrap.style.display = 'block';
       if (!videoPollTimer) {
         videoPollTimer = setInterval(pollVideoStatus, 2000);
+      }
+      const _curBatchDone = Array.isArray(d.completed_videos) ? d.completed_videos : [];
+      const _liveSig = `${_curBatchDone.length}:${d.latest_video || ''}`;
+      if (_curBatchDone.length > 0 && window._lastLiveBatchSig !== _liveSig) {
+        window._lastLiveBatchSig = _liveSig;
+        loadLocalVideoHistory(true);
+        setTimeout(() => loadLocalVideoHistory(true), 2500);
       }
     }
     if (d.auto_switching) {
@@ -15216,10 +17795,10 @@ async function pollVideoStatus() {
         }
       }
       if (dState) {
-        const isImgDoneOrRun = (currentMiniMaxMode === 'image') || /MiniMax-H3-Image|写真|大图|\.(png|jpe?g|webp)/i.test(d.message || '');
+        const isImgDoneOrRun = (currentMiniMaxMode === 'image') || /MiniMax-H3-Image|写真|高清图|文生图|改图|大图|\.(png|jpe?g|webp)/i.test(d.message || '');
         dState.innerText = d.running
-          ? (isImgDoneOrRun ? '⏳ 4K 写真图片正在生成中...' : '⏳ 视频正在生成中...')
-          : (isImgDoneOrRun ? '✅ 4K 写真图片生成已完成' : '✅ 视频生成已完成');
+          ? (isImgDoneOrRun ? '⏳ 图片正在生成中...' : '⏳ 视频正在生成中...')
+          : (isImgDoneOrRun ? '✅ 图片生成已完成' : '✅ 视频生成已完成');
         dState.style.color = d.running ? '#f59e0b' : '#10b981';
       }
     }
@@ -15241,6 +17820,10 @@ async function pollVideoStatus() {
       const postRes = await _runRef2vaPostPipeline(rawBatchAll);
       await loadLocalVideoHistory(true);
       const finalBatch = (postRes && postRes.files) ? postRes.files : rawBatchAll;
+      if (window._ref2vaLongSplitActive && typeof window._ref2vaLongSplitNotify === 'function') {
+        window._ref2vaLongSplitNotify(true, finalBatch, '', false);
+        return;
+      }
       const autoSrChk = document.getElementById('autoUpscale2kChk');
       let queuedAnyUpscale = false;
       if (autoSrChk && autoSrChk.checked) {
@@ -15275,6 +17858,14 @@ async function pollVideoStatus() {
           window._pendingAutoShutdownAfterUpscale = true;
         } else {
           await _triggerRef2vaAutoShutdownNow();
+        }
+      }
+      if (typeof _r2abState !== 'undefined' && _r2abState.running) {
+        if (queuedAnyUpscale || upscalePollTimer || autoUpscaleQueue.length > 0) {
+          _r2abState.waitingUpscale = true;
+          _r2abSyncUiStatus('等待 2K 超分完成后进入下一条...');
+        } else if (typeof window._r2abNotifyJobDone === 'function') {
+          window._r2abNotifyJobDone(true, '', false);
         }
       }
     }
@@ -15436,6 +18027,11 @@ async function upscaleVideoByName(fname, presetOverride, fromQueue = false) {
         dState.style.color = '#ef4444';
       }
       setUpscaleBtnRunningState(false);
+      if (typeof _r2abState !== 'undefined' && _r2abState.running && _r2abState.waitingUpscale) {
+        _r2abState.waitingUpscale = false;
+        _r2abLog(`⚠️ 2K 超分启动失败（原片已保存）：${errTxt}`);
+        if (typeof window._r2abNotifyJobDone === 'function') window._r2abNotifyJobDone(true, '', false);
+      }
       return;
     }
     if (d.already_running && d.source_video && d.source_video !== fname) {
@@ -15506,6 +18102,11 @@ async function pollUpscaleStatus() {
         dState.style.color = isCancel ? '#f59e0b' : '#ef4444';
       }
       setUpscaleBtnRunningState(false);
+      if (typeof _r2abState !== 'undefined' && _r2abState.running && _r2abState.waitingUpscale) {
+        _r2abState.waitingUpscale = false;
+        _r2abLog(`⚠️ 2K 超分失败（原片已保存）：${d.error}`);
+        if (typeof window._r2abNotifyJobDone === 'function') window._r2abNotifyJobDone(!isCancel, isCancel ? d.error : '', isCancel);
+      }
       return;
     }
     // 防止新开机首条或队列切换到下一条视频后，云端后台线程尚未把 running 置为 true 时误读到空/上一条状态导致跳单
@@ -15592,6 +18193,9 @@ async function pollUpscaleStatus() {
         if (dv && dv.running && !videoPollTimer) {
           pollVideoStatus();
           videoPollTimer = setInterval(pollVideoStatus, 2000);
+        } else if (typeof _r2abState !== 'undefined' && _r2abState.running && _r2abState.waitingUpscale) {
+          _r2abState.waitingUpscale = false;
+          if (typeof window._r2abNotifyJobDone === 'function') window._r2abNotifyJobDone(true, '', false);
         } else if (window._pendingAutoShutdownAfterUpscale && !_ref2vaBatchRunning) {
           await _triggerRef2vaAutoShutdownNow();
         }
@@ -16194,11 +18798,9 @@ function renderCc0PortraitGalleryModal() {
   const targetOptsHtml = [
     ...castRoles.map(c => `<option value="${escapeHtmlAttr(c.id)}" ${_cc0ModalState.target === c.id ? 'selected' : ''}>🎬 短剧【角色${escapeHtmlAttr(c.id)}${c.name ? ' · ' + escapeHtmlAttr(c.name) : ''}】(选人像=锁脸定妆；选服装=填入穿搭描述)</option>`),
     `<option value="NEW_ROLE" ${_cc0ModalState.target === 'NEW_ROLE' ? 'selected' : ''}>➕ 新增一个短剧角色并应用</option>`,
-    `<option value="FUSION_SLOT_0" ${_cc0ModalState.target === 'FUSION_SLOT_0' ? 'selected' : ''}>🧑 送入【02 · 角色合成】① 人脸照片槽</option>`,
-    `<option value="FUSION_OUTFIT" ${(_cc0ModalState.target === 'FUSION_OUTFIT' || _cc0ModalState.target === 'FUSION_TARGET') ? 'selected' : ''}>👗 送入【02 · 角色合成】② 服饰穿搭槽</option>`,
-    `<option value="FUSION_POSE" ${_cc0ModalState.target === 'FUSION_POSE' ? 'selected' : ''}>💃 送入【02 · 角色合成】③ 姿势动作槽</option>`,
-    `<option value="QWEN_CHAR_SLOT" ${_cc0ModalState.target === 'QWEN_CHAR_SLOT' ? 'selected' : ''}>🎨 送入【Qwen-2.1】角色原图槽 (保脸)</option>`,
-    `<option value="QWEN_POSE_SLOT" ${_cc0ModalState.target === 'QWEN_POSE_SLOT' ? 'selected' : ''}>🕺 送入【Qwen-2.1】3D 姿势参考槽</option>`,
+    `<option value="FUSION_SLOT_0" ${_cc0ModalState.target === 'FUSION_SLOT_0' ? 'selected' : ''}>🧑 送入【01 · 角色合成】① 人脸照片槽</option>`,
+    `<option value="FUSION_OUTFIT" ${(_cc0ModalState.target === 'FUSION_OUTFIT' || _cc0ModalState.target === 'FUSION_TARGET') ? 'selected' : ''}>👗 送入【01 · 角色合成】② 服饰穿搭槽</option>`,
+    `<option value="FUSION_POSE" ${_cc0ModalState.target === 'FUSION_POSE' ? 'selected' : ''}>💃 送入【01 · 角色合成】③ 姿势动作槽</option>`,
     `<option value="REF2VA_PIC_0" ${_cc0ModalState.target === 'REF2VA_PIC_0' ? 'selected' : ''}>🕺 送入【06 · 白模动作】&lt;Picture 1&gt; 主角槽</option>`,
     `<option value="REF2VA_PIC_1" ${_cc0ModalState.target === 'REF2VA_PIC_1' ? 'selected' : ''}>👗 送入【06 · 白模动作】&lt;Picture 2&gt; 服装槽</option>`,
   ].join('');
@@ -16283,14 +18885,14 @@ function renderCc0PortraitGalleryModal() {
           } else if (tab === 'costume' || tab === 'anime') {
             btnsHtml = `
               <div style="display:flex;gap:4px;">
-                <button type="button" onclick="pickCc0PortraitItem('${escapeHtmlAttr(it.id)}', '${escapeHtmlAttr(fullRel)}', '${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', 'fusion_target', this)" style="flex:1.15;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #ec4899;background:rgba(236,72,153,0.22);color:#fbcfe8;cursor:pointer;" title="将此套服装高清图与提示词载入【02·角色合成】第二步，直接给您的人脸换上此套衣服">🪄 送入换装</button>
-                <button type="button" onclick="applyPosewearPromptOnly('${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', this)" style="flex:1;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #10b981;background:rgba(16,185,129,0.18);color:#6ee7b7;cursor:pointer;" title="将此套穿搭的中英文描述填入当前短剧角色描述并复制到剪贴板">📝 用此穿搭词</button>
+                <button type="button" onclick="pickCc0PortraitItem('${escapeHtmlAttr(it.id)}', '${escapeHtmlAttr(fullRel)}', '${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', 'fusion_target', this)" style="flex:1.15;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #ec4899;background:rgba(236,72,153,0.22);color:#fbcfe8;cursor:pointer;" title="载入此套服装高清图到当前目标服装卡槽">🪄 送入换装</button>
+                <button type="button" onclick="applyPosewearPromptOnly('${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', this)" style="flex:1;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #10b981;background:rgba(16,185,129,0.18);color:#6ee7b7;cursor:pointer;" title="将此套穿搭的中英文描述填入提示词框并复制到剪贴板">📝 用此穿搭词</button>
               </div>
             `;
           } else {
             btnsHtml = `
               <div style="display:flex;gap:4px;">
-                <button type="button" onclick="pickCc0PortraitItem('${escapeHtmlAttr(it.id)}', '${escapeHtmlAttr(fullRel)}', '${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', 'fusion_target', this)" style="flex:1.15;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #38bdf8;background:rgba(56,189,248,0.22);color:#7dd3fc;cursor:pointer;" title="将当前角度的姿势参考图与提示词送入【02·角色合成】第二步目标图槽">🪄 送入目标图</button>
+                <button type="button" onclick="pickCc0PortraitItem('${escapeHtmlAttr(it.id)}', '${escapeHtmlAttr(fullRel)}', '${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', 'fusion_target', this)" style="flex:1.15;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #38bdf8;background:rgba(56,189,248,0.22);color:#7dd3fc;cursor:pointer;" title="将当前角度的姿势高清图载入目标姿势卡槽">🪄 送入目标图</button>
                 <button type="button" onclick="applyPosewearPromptOnly('${escapeHtmlAttr(zhPrompt)}', '${escapeHtmlAttr(enPrompt)}', this)" style="flex:1;padding:4px 0;font-size:10.5px;font-weight:800;border-radius:5px;border:1px solid #f59e0b;background:rgba(245,158,11,0.18);color:#fde68a;cursor:pointer;" title="复制当前姿势与机位角度的中英文提示词">📋 复制姿势词</button>
               </div>
             `;
@@ -16374,7 +18976,8 @@ async function applyPosewearPromptOnly(zhPrompt, enPrompt, btnEl) {
 
 async function pickCc0PortraitItem(itemId, fullPath, descZh, descEn, actionKind, btnEl) {
   let target = _cc0ModalState.target || 'A';
-  if (actionKind === 'fusion_target') {
+  const isDirectSlotTarget = target.startsWith('REF2VA_PIC_');
+  if (actionKind === 'fusion_target' && !isDirectSlotTarget) {
     target = 'FUSION_TARGET';
   } else if (target === 'NEW_ROLE') {
     addDramaCastRole();
@@ -16401,23 +19004,6 @@ async function pickCc0PortraitItem(itemId, fullPath, descZh, descEn, actionKind,
     const d = await r.json();
     if (!d || !d.ok) {
       alert('选用素材失败: ' + ((d && d.error) || '未知错误'));
-      return;
-    }
-    if (target === 'QWEN_CHAR_SLOT') {
-      if (d.image_b64) setQwenCharImage(d.image_b64);
-      document.getElementById('cc0PortraitGalleryModal').style.display = 'none';
-      switchImageEngine('qwen21', true);
-      if (currentMiniMaxMode !== 'image') switchMiniMaxMode('image');
-      showGlobalCopyToast('✅ 已载入【Qwen-Image-2.1 角色原图槽】！');
-      return;
-    }
-    if (target === 'QWEN_POSE_SLOT') {
-      if (d.image_b64) setQwenCustomPoseImage(d.image_b64, `PoseWear #${itemId}`);
-      document.getElementById('cc0PortraitGalleryModal').style.display = 'none';
-      switchImageEngine('qwen21', true);
-      if (currentMiniMaxMode !== 'image') switchMiniMaxMode('image');
-      switchQwenImageSubMode('pose');
-      showGlobalCopyToast('✅ 已将 PoseWear 3D 姿势载入【Qwen-Image-2.1 控姿势槽】！');
       return;
     }
     if (target.startsWith('REF2VA_PIC_')) {
@@ -17535,7 +20121,6 @@ function saveUiWorkspaceStateDebounced() {
           fusion_face_use_crop: Boolean(fusionFaceUseCrop),
           fusion_target_list: Array.isArray(fusionTargetList) ? fusionTargetList : [''],
           fusion_target_slot_kinds: Array.isArray(fusionTargetSlotKinds) ? fusionTargetSlotKinds : [''],
-          fusion_batch_completed_files: Array.isArray(fusionBatchCompletedFiles) ? fusionBatchCompletedFiles : [],
         }),
       }).catch(() => {});
     } catch (e) {}
@@ -17598,19 +20183,27 @@ async function restoreUiWorkspaceState() {
     if (multiSel && fusionTargetList.filter(Boolean).length >= 2 && subToUse !== 'faceswap') {
       multiSel.value = 'combine';
     }
-    if (Array.isArray(st.fusion_batch_completed_files) && st.fusion_batch_completed_files.length > 0) {
-      fusionBatchCompletedFiles = st.fusion_batch_completed_files;
-    }
     if (subToUse) {
       switchFusionSubMode(subToUse);
     } else {
       renderFusionTargetCards();
     }
-    renderFusionBatchGallery();
     if (tabToUse) {
       switchMiniMaxMode(tabToUse);
     }
     await restoreLocalStudioDraft();
+    if (currentMiniMaxMode === 'image') {
+      let migrateAuto = false;
+      try {
+        if (fusionSlotsB64[2] && !localStorage.getItem('easycolab_h3_auto_res_v2')) {
+          localStorage.setItem('easycolab_h3_auto_res_v2', '1');
+          migrateAuto = true;
+        }
+      } catch (e) {}
+      if (typeof syncH3AutoResOptionLabel === 'function') {
+        syncH3AutoResOptionLabel(migrateAuto);
+      }
+    }
   } catch (e) {} finally {
     _restoringUiState = false;
   }
@@ -17706,6 +20299,7 @@ function saveLocalStudioDraftImmediate() {
       },
       spec: {
         videoRes: gVal('videoRes'),
+        videoResManual: Boolean(window._userManualResOverride),
         videoSteps: gVal('videoSteps'),
         videoFrames: gVal('videoFrames'),
         videoSeed: gVal('videoSeed'),
@@ -17728,7 +20322,11 @@ function saveLocalStudioDraftImmediate() {
         smoothness: gVal('selRef2vaSmoothness'),
         cropMode: gVal('selRef2vaCropMode'),
         freedom: gVal('selRef2vaFreedom'),
+        bodyProportion: gVal('selRef2vaBodyProportion'),
         muxOrigBgm: gChk('chkRef2vaMuxOrigBgm'),
+        bgmMode: gVal('selRef2vaBgmMode'),
+        speedMode: gVal('selRef2vaSpeedMode'),
+        promptTemplate: gVal('selRef2vaPromptTemplate'),
         autoFaceFix: gChk('chkRef2vaAutoFaceFix'),
       },
     };
@@ -17762,10 +20360,12 @@ async function restoreLocalStudioDraft() {
         }
       }
     });
-    if (typeof updateH3AutoLoraPreview === 'function') updateH3AutoLoraPreview();
     if (currentMiniMaxMode === 'ref2va' && typeof _setRef2vaExtraPromptsOpen === 'function') {
       const hasExtra = ['videoSoundPrompt', 'videoMusicPrompt', 'videoNegPrompt'].some(id => ((document.getElementById(id) || {}).value || '').trim().length > 0);
       _setRef2vaExtraPromptsOpen(hasExtra);
+    }
+    if (!(draft && draft.spec) && typeof updateH3AutoLoraPreview === 'function') {
+      updateH3AutoLoraPreview();
     }
   }
 
@@ -17776,12 +20376,29 @@ async function restoreLocalStudioDraft() {
       const hasOpt = Array.from(resSel.options || []).some(o => o.value === sp.videoRes);
       if (hasOpt) resSel.value = sp.videoRes;
     }
+    if (sp.videoResManual === true) {
+      window._userManualResOverride = true;
+      if (typeof _detectPromptResolutionSpec === 'function') {
+        const curFull = ['videoPrompt', 'videoSoundPrompt', 'videoMusicPrompt']
+          .map(id => ((document.getElementById(id) || {}).value || '').trim())
+          .join('\n').trim();
+        const det = _detectPromptResolutionSpec(curFull, currentMiniMaxMode, (resSel && resSel.value) || '');
+        window._lastAutoDetectedResKey = det ? `${currentMiniMaxMode}:${det.res}` : '';
+      }
+    } else {
+      window._userManualResOverride = false;
+      window._lastAutoDetectedResKey = '';
+    }
+    if (draft && draft.prompts && typeof updateH3AutoLoraPreview === 'function') {
+      updateH3AutoLoraPreview();
+    }
     const stEl = document.getElementById('videoSteps');
     if (stEl && sp.videoSteps) {
       stEl.value = sp.videoSteps;
       const stLbl = document.getElementById('stepsValLabel');
       if (stLbl) stLbl.innerText = sp.videoSteps + ' 步';
     }
+    if (typeof updateNegPromptHint === 'function') updateNegPromptHint();
     const frEl = document.getElementById('videoFrames');
     if (frEl && sp.videoFrames) {
       frEl.value = sp.videoFrames;
@@ -17825,7 +20442,13 @@ async function restoreLocalStudioDraft() {
     setV('selRef2vaSmoothness', r2.smoothness);
     setV('selRef2vaCropMode', r2.cropMode);
     setV('selRef2vaFreedom', r2.freedom);
+    setV('selRef2vaBodyProportion', r2.bodyProportion);
     setC('chkRef2vaMuxOrigBgm', r2.muxOrigBgm);
+    setV('selRef2vaSpeedMode', r2.speedMode);
+    setV('selRef2vaPromptTemplate', r2.promptTemplate);
+    if (typeof _restoreRef2vaBgmSelectFromChecks === 'function') _restoreRef2vaBgmSelectFromChecks(r2.bgmMode || '');
+    if (typeof _syncRef2vaClayTweaksBadge === 'function') _syncRef2vaClayTweaksBadge();
+    if (typeof syncRef2vaStepsGuard === 'function') syncRef2vaStepsGuard(false);
     setC('chkRef2vaAutoFaceFix', r2.autoFaceFix);
   }
 
@@ -18016,10 +20639,6 @@ setInterval(() => { if (typeof refreshTgStatusUI === 'function') refreshTgStatus
     let fixedBackdrop = null;
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (cur.nodeType === 1) {
-        if (cur.id === 'qwenPoseLibraryPanel') {
-          const g = document.getElementById('qwenPoseGrid');
-          if (g && g.offsetParent !== null) return g;
-        }
         const tag = cur.tagName;
         if (tag === 'TEXTAREA') {
           return cur;
@@ -18039,6 +20658,8 @@ setInterval(() => { if (typeof refreshTgStatusUI === 'function') refreshTgStatus
   }
 
   document.addEventListener('wheel', function(e) {
+    const lbModal = document.getElementById('mediaLightboxModal');
+    if (lbModal && lbModal.style.display === 'flex' && lbModal.contains(e.target)) return;
     if (e.ctrlKey) return;
     const targetBox = findInnerScrollContainer(e.target);
     if (!targetBox) return;
@@ -18046,9 +20667,14 @@ setInterval(() => { if (typeof refreshTgStatusUI === 'function') refreshTgStatus
     const dy = (e.deltaY || 0) * scale;
     const dx = (e.deltaX || 0) * scale;
     if (Math.abs(dy) < Math.abs(dx) && dx !== 0) return;
+    const maxScroll = Math.max(0, targetBox.scrollHeight - targetBox.clientHeight);
+    if (targetBox.id === 'logBox') {
+      const rect = targetBox.getBoundingClientRect();
+      if (dy > 0 && rect.bottom > window.innerHeight - 4) return;
+      if (dy < 0 && targetBox.scrollTop <= 0 && rect.top < 12) return;
+    }
     e.preventDefault();
     e.stopPropagation();
-    const maxScroll = Math.max(0, targetBox.scrollHeight - targetBox.clientHeight);
     if (maxScroll > 0 && dy !== 0) {
       targetBox.scrollTop = Math.max(0, Math.min(maxScroll, targetBox.scrollTop + dy));
     }
@@ -18648,52 +21274,6 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "config": cfg_tg, "status": st_tg})
             return
 
-        if self.path.startswith("/api/qwen_poses"):
-            manifest_p = BASE_DIR / ".qwen_pose_library" / "manifest.json"
-            items = []
-            if manifest_p.is_file():
-                try:
-                    items = json.loads(manifest_p.read_text(encoding="utf-8"))
-                except Exception:
-                    items = []
-            self._send_json({"ok": True, "count": len(items), "items": items})
-            return
-
-        if self.path.startswith("/api/qwen_pose_img/"):
-            raw_fn = urllib.parse.unquote(self.path.split("/api/qwen_pose_img/", 1)[-1].split("?")[0])
-            safe_fn = os.path.basename(raw_fn)
-            img_p = BASE_DIR / ".qwen_pose_library" / "images" / safe_fn
-            if not img_p.is_file():
-                self._send_json({"error": "pose not found"}, status=404)
-                return
-            data_b = img_p.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/webp" if safe_fn.lower().endswith(".webp") else "image/png")
-            self.send_header("Cache-Control", "public, max-age=86400")
-            self.send_header("Content-Length", str(len(data_b)))
-            self.end_headers()
-            self.wfile.write(data_b)
-            return
-
-        if self.path.startswith("/api/qwen_loras"):
-            builtin_loras = [
-                "chatrlabs-omni-lora-v0.1-bf16.safetensors",
-                "VNCCS_QI2_PoseStudioV1.1.safetensors",
-                "VNCCS_QI2_PoseStudioV3.safetensors",
-                "Qwen-Image-2.1-NSFW-Image-Edit.safetensors",
-                "chatrlabs-omni-turbo-8step-fp32.safetensors",
-            ]
-            live_loras = []
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:30000/v1/qwen_image/loras", timeout=3) as rl:
-                    d_l = json.loads(rl.read().decode("utf-8"))
-                    live_loras = list(d_l.get("loras") or [])
-            except Exception:
-                pass
-            merged = list(dict.fromkeys(live_loras + builtin_loras))
-            self._send_json({"ok": True, "loras": merged, "from_cloud": bool(live_loras)})
-            return
-
         if self.path.startswith("/api/ui_workspace_state"):
             st_file = LOCAL_MOVIES_DIR / ".ui_workspace_state.json"
             st_data = {}
@@ -18803,6 +21383,7 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 "metrics": metrics,
                 "gdrive_info": _query_local_gdrive_info(force=force),
                 "custom_models": _load_custom_models(),
+                "local_media_sig": _compute_local_media_sig(),
             })
             return
 
@@ -18847,11 +21428,19 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                     remote_tail = _fetch_remote_server_log_fallback(max_lines=25, active_hint=active_hint, ttl_sec=6.0)
                     if remote_tail:
                         cur_logs = cur_logs + [""] + remote_tail
+            log_age_sec = 0.0
+            try:
+                if DEPLOY_LOG_FILE.is_file():
+                    log_age_sec = max(0.0, time.time() - DEPLOY_LOG_FILE.stat().st_mtime)
+            except Exception:
+                pass
             self._send_json({
                 "running": is_run,
                 "logs": cur_logs,
                 "exit_code": ex_code,
                 "llama_live": llama_live,
+                "log_age_sec": round(log_age_sec, 2),
+                "local_media_sig": _compute_local_media_sig(),
             })
             return
 
@@ -19181,7 +21770,10 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 pct_val = 4
                 p_job = _PENDING_VIDEO_JOB.get("payload") or {}
                 c_tmp = _load_endpoint_cfg()
-                is_img_job = (p_job.get("mode") == "image") or str(c_tmp.get("model_folder") or "") == "MiniMax-H3-Image"
+                is_img_job = (p_job.get("mode") == "image") or any(
+                    k in str(c_tmp.get("model_folder") or "").lower()
+                    for k in ("minimax-h3-image", "z-image")
+                )
                 is_av_job = (p_job.get("mode") == "avatar") or str(c_tmp.get("model_folder") or "").startswith("LongCat-Video-Avatar")
                 is_ref2_job = (p_job.get("mode") == "ref2va") or str(c_tmp.get("model_folder") or "") == "MiniMax-H3-Ref2VA"
                 target_eng = "MiniMax-H3-Image (4K无审查)" if is_img_job else ("LongCat-Video-Avatar-1.6" if is_av_job else ("MiniMax-H3-Ref2VA (白模/动作迁移)" if is_ref2_job else "MiniMax-H3"))
@@ -19218,7 +21810,13 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
             try:
                 with urllib.request.urlopen(req, timeout=12) as resp:
                     d = json.loads(resp.read().decode("utf-8"))
-                    is_img_eng = str(cfg.get("model_folder") or "") == "MiniMax-H3-Image"
+                    _mf_low = str(cfg.get("model_folder") or "").lower()
+                    _msg_cur = str(d.get("message") or "")
+                    is_img_eng = (
+                        any(k in _mf_low for k in ("minimax-h3-image", "z-image"))
+                        or any(k in _msg_cur for k in ("MiniMax-H3-Image", "高清图", "写真"))
+                        or str(d.get("latest_video") or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+                    )
                     gen_tag = "图片生成" if is_img_eng else "视频生成"
                     done_log_tag = "图片完成" if is_img_eng else "视频完成"
                     if d.get("running"):
@@ -19230,23 +21828,65 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                             pass
                         if d.get("message"):
                             _append_panel_log(f"[{gen_tag}] {d.get('message')}")
+                        # 连抽期间只要已有成片完成，立即后台预拉回本机，防止后续中途停止时丢失已完成的成片
+                        done_so_far = [
+                            os.path.basename(str(fn.get("name") if isinstance(fn, dict) else fn))
+                            for fn in (d.get("completed_videos") or [])
+                            if (fn.get("name") if isinstance(fn, dict) else fn)
+                        ]
+                        if done_so_far and not _VIDEO_DL_STATE.get("active"):
+                            miss_mid = [
+                                fn for fn in done_so_far
+                                if not ((LOCAL_MOVIES_DIR / fn).exists() and (LOCAL_MOVIES_DIR / fn).stat().st_size > 1024)
+                            ]
+                            if miss_mid:
+                                def _bg_dl_mid(fn_list):
+                                    for f_item in fn_list:
+                                        _download_remote_video_to_local(f_item, 0.0)
+                                threading.Thread(target=_bg_dl_mid, args=(miss_mid,), daemon=True).start()
                         timing_info = _compute_video_timing_from_logs(int(d.get("pct") or 8))
                         d["elapsed_sec"] = timing_info["elapsed_sec"]
                         d["eta_sec"] = timing_info["eta_sec"]
                     elif d.get("error"):
                         err_msg = str(d.get("error") or "").strip()
                         err_tag = "图片失败" if is_img_eng else "视频失败"
-                        if err_msg and _LAST_LOGGED_VIDEO_ERR[0] != err_msg:
-                            _LAST_LOGGED_VIDEO_ERR[0] = err_msg
-                            _append_panel_log(f"❌ [{err_tag}] {err_msg}")
+                        # 若批次中途停止前已有完成成片，先抢救回传至本机，再返回中断状态
+                        vids_done = [
+                            os.path.basename(str(fn.get("name") if isinstance(fn, dict) else fn))
+                            for fn in (d.get("completed_videos") or ([d["latest_video"]] if d.get("latest_video") else []))
+                            if (fn.get("name") if isinstance(fn, dict) else fn)
+                        ]
+                        miss_done = [
+                            fn for fn in vids_done
+                            if not ((LOCAL_MOVIES_DIR / fn).exists() and (LOCAL_MOVIES_DIR / fn).stat().st_size > 1024)
+                        ]
+                        if miss_done:
+                            if not _VIDEO_DL_STATE.get("active"):
+                                def _bg_dl_rescued(fn_list):
+                                    for f_item in fn_list:
+                                        _download_remote_video_to_local(f_item, 0.0)
+                                threading.Thread(target=_bg_dl_rescued, args=(miss_done,), daemon=True).start()
+                            d["running"] = True
+                            d["error"] = ""
+                            d["downloading_local"] = True
+                            d["pct"] = 96
+                            d["message"] = f"⬇️ 后续连抽已停止，正在把已完成的 {len(vids_done)} 条成片回传至本机..."
+                        else:
+                            if err_msg and _LAST_LOGGED_VIDEO_ERR[0] != err_msg:
+                                _LAST_LOGGED_VIDEO_ERR[0] = err_msg
+                                _append_panel_log(f"❌ [{err_tag}] {err_msg}")
                     else:
-                        vids = d.get("completed_videos") or ([d["latest_video"]] if d.get("latest_video") else []) or (d.get("history") or [])[:1]
+                        raw_vids = d.get("completed_videos") or ([d["latest_video"]] if d.get("latest_video") else []) or []
+                        vids = [
+                            os.path.basename(str(fn.get("name") if isinstance(fn, dict) else fn))
+                            for fn in raw_vids
+                            if (fn.get("name") if isinstance(fn, dict) else fn)
+                        ]
                         el_s = float(d.get("elapsed_s") or 0.0)
                         per_vid_el = (el_s / max(1, len(vids))) if el_s > 0 else 0.0
                         missing_vids = []
-                        for fn in vids:
-                            if fn:
-                                safe_fn = os.path.basename(str(fn))
+                        for safe_fn in vids:
+                            if safe_fn:
                                 lp = LOCAL_MOVIES_DIR / safe_fn
                                 if not (lp.exists() and lp.stat().st_size > 1024):
                                     missing_vids.append(safe_fn)
@@ -19264,8 +21904,8 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                             d["running"] = True
                             d["downloading_local"] = True
                             d["pct"] = max(95, min(99, 95 + int(dl_pct * 0.04)))
-                            media_noun = "4K 写真图片" if is_img_eng else "视频"
-                            d["message"] = f"⬇️ 云端{media_noun}已生成！正在回传保存至本机 ~/Movies/EasyColab/ ({done_m:.1f}/{tot_m:.1f} MB, {dl_pct}%)"
+                            media_noun = "高清图片" if is_img_eng else "视频"
+                            d["message"] = f"⬇️ 云端{media_noun}已生成！正在回传保存至本机 {_format_display_save_dir(LOCAL_MOVIES_DIR)}/ ({done_m:.1f}/{tot_m:.1f} MB, {dl_pct}%)"
                             timing_info = _compute_video_timing_from_logs(int(d["pct"]))
                             d["elapsed_sec"] = timing_info["elapsed_sec"]
                             d["eta_sec"] = max(1, int(round(max(0.0, tot_m - done_m) / max(0.15, spd_mbs))))
@@ -20512,9 +23152,9 @@ p.wait()
                 }
                 meta_file.write_text(json.dumps(meta_map, ensure_ascii=False, indent=2), encoding="utf-8")
                 # 异步备份至 20TB Google Drive (gdrive:pro6000-output/white_models/)
-                rc_bin = BASE_DIR / ".venv" / "bin" / "rclone"
+                rc_bin = _find_rclone_bin()
                 rc_cfg = BASE_DIR / ".gdrive_rclone.conf"
-                if rc_bin.is_file() and rc_cfg.is_file():
+                if rc_bin and rc_cfg.is_file():
                     subprocess.Popen(
                         [str(rc_bin), "copy", str(out_fp), "gdrive:pro6000-output/white_models", "--config", str(rc_cfg)],
                         stdout=subprocess.DEVNULL,
@@ -20584,9 +23224,9 @@ p.wait()
                 os.replace(tmp_out, str(target_fp))
                 tmp_out = None
                 # 异步更新云盘副本
-                rc_bin = BASE_DIR / ".venv" / "bin" / "rclone"
+                rc_bin = _find_rclone_bin()
                 rc_cfg = BASE_DIR / ".gdrive_rclone.conf"
-                if rc_bin.is_file() and rc_cfg.is_file():
+                if rc_bin and rc_cfg.is_file():
                     from datetime import datetime as _dt_b, timezone as _tz_b, timedelta as _td_b
                     _ym_b = _dt_b.now(_tz_b(_td_b(hours=8))).strftime("%Y.%m")
                     subprocess.Popen(
@@ -20600,6 +23240,163 @@ p.wait()
                 self._send_json({"ok": False, "error": f"回贴原声 BGM 失败: {ex_mux}"})
             finally:
                 for tp in (tmp_src, tmp_out):
+                    if tp and os.path.exists(tp):
+                        try:
+                            os.remove(tp)
+                        except Exception:
+                            pass
+            return
+
+        if self.path == "/api/ref2va_stitch_segments":
+            raw_files = payload.get("files") or []
+            seg_names = [os.path.basename(str(f or "").strip()) for f in raw_files if str(f or "").strip()]
+            seg_paths = [LOCAL_MOVIES_DIR / fn for fn in seg_names if (LOCAL_MOVIES_DIR / fn).is_file()]
+            if len(seg_paths) < 2:
+                self._send_json({"ok": False, "error": f"有效分段视频不足 2 段（当前仅找到 {len(seg_paths)} 段）"})
+                return
+            source_b64 = str(payload.get("source_video_b64") or "").strip()
+            start_sec = max(0.0, float(payload.get("start_sec") or 0.0))
+            mux_orig_bgm = bool(payload.get("mux_orig_bgm", True))
+            import tempfile as _tf_st
+            tmp_src_st = None
+            tmp_out_st = None
+            try:
+                # 1. 探测首段分辨率作为统一画布尺寸
+                probe_wh = subprocess.check_output(
+                    ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(seg_paths[0])],
+                    text=True,
+                    timeout=10,
+                ).strip()
+                pw, ph = 832, 480
+                if "x" in probe_wh:
+                    parts_wh = probe_wh.split("x", 1)
+                    pw = max(64, int(parts_wh[0]) // 2 * 2)
+                    ph = max(64, int(parts_wh[1]) // 2 * 2)
+
+                # 2. 检查是否回贴完整连续原声 BGM
+                has_orig_audio = False
+                if mux_orig_bgm and source_b64:
+                    raw_sb = base64.b64decode(source_b64.split(",", 1)[-1])
+                    fd_s, tmp_src_st = _tf_st.mkstemp(prefix="stitch_bgm_", suffix=".mp4")
+                    os.close(fd_s)
+                    with open(tmp_src_st, "wb") as wf:
+                        wf.write(raw_sb)
+                    probe_oa = subprocess.check_output(
+                        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", tmp_src_st],
+                        text=True,
+                        timeout=10,
+                    ).strip()
+                    has_orig_audio = bool(probe_oa)
+
+                # 3. 检查各分段是否都包含音轨（若不用原声则保留 H3 原生拼接音轨）
+                all_segs_have_audio = True
+                if not has_orig_audio:
+                    for sp in seg_paths:
+                        pa = subprocess.check_output(
+                            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(sp)],
+                            text=True,
+                            timeout=10,
+                        ).strip()
+                        if not pa:
+                            all_segs_have_audio = False
+                            break
+
+                k = len(seg_paths)
+                cmd_st = ["ffmpeg", "-y", "-v", "error"]
+                for sp in seg_paths:
+                    cmd_st.extend(["-i", str(sp)])
+                if has_orig_audio and tmp_src_st:
+                    if start_sec > 0.0:
+                        cmd_st.extend(["-ss", f"{start_sec:.3f}"])
+                    cmd_st.extend(["-i", tmp_src_st])
+
+                fc_parts = []
+                v_refs = []
+                a_refs = []
+                for idx in range(k):
+                    fc_parts.append(
+                        f"[{idx}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,"
+                        f"pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2,fps=24,format=yuv420p,setpts=PTS-STARTPTS[v{idx}]"
+                    )
+                    v_refs.append(f"[v{idx}]")
+                    if not has_orig_audio and all_segs_have_audio:
+                        fc_parts.append(f"[{idx}:a]aresample=32000,asetpts=PTS-STARTPTS[a{idx}]")
+                        a_refs.append(f"[a{idx}]")
+
+                if has_orig_audio:
+                    fc_parts.append(f"{''.join(v_refs)}concat=n={k}:v=1:a=0[vout]")
+                    cmd_st.extend([
+                        "-filter_complex", ";".join(fc_parts),
+                        "-map", "[vout]", "-map", f"{k}:a:0",
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
+                        "-shortest", "-movflags", "+faststart",
+                    ])
+                elif all_segs_have_audio:
+                    interleaved = "".join(f"{v_refs[i]}{a_refs[i]}" for i in range(k))
+                    fc_parts.append(f"{interleaved}concat=n={k}:v=1:a=1[vout][aout]")
+                    cmd_st.extend([
+                        "-filter_complex", ";".join(fc_parts),
+                        "-map", "[vout]", "-map", "[aout]",
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
+                        "-movflags", "+faststart",
+                    ])
+                else:
+                    fc_parts.append(f"{''.join(v_refs)}concat=n={k}:v=1:a=0[vout]")
+                    cmd_st.extend([
+                        "-filter_complex", ";".join(fc_parts),
+                        "-map", "[vout]",
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart",
+                    ])
+
+                ts_st = time.strftime("%Y%m%d_%H%M%S")
+                tmp_out_st = str(LOCAL_MOVIES_DIR / f".stitch_tmp_{ts_st}.mp4")
+                cmd_st.append(tmp_out_st)
+                subprocess.run(cmd_st, check=True, timeout=240)
+
+                dur_out = 0.0
+                try:
+                    dur_str = subprocess.check_output(
+                        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", tmp_out_st],
+                        text=True,
+                        timeout=10,
+                    ).strip()
+                    dur_out = round(float(dur_str), 1)
+                except Exception:
+                    pass
+                dur_tag = f"{int(round(dur_out))}s" if dur_out > 0 else f"{k * 10}s"
+                out_name = f"minimax_h3_ref2va_full_{ts_st}_{k}seg_{dur_tag}.mp4"
+                out_fp = LOCAL_MOVIES_DIR / out_name
+                os.replace(tmp_out_st, str(out_fp))
+                tmp_out_st = None
+
+                # 异步同步完整拼接长视频至 Google Drive
+                rc_bin = _find_rclone_bin()
+                rc_cfg = BASE_DIR / ".gdrive_rclone.conf"
+                if rc_bin and rc_cfg.is_file():
+                    from datetime import datetime as _dt_st, timezone as _tz_st, timedelta as _td_st
+                    _ym_st = _dt_st.now(_tz_st(_td_st(hours=8))).strftime("%Y.%m")
+                    subprocess.Popen(
+                        [str(rc_bin), "copy", str(out_fp), f"gdrive:pro6000-output/{_ym_st}/videos", "--config", str(rc_cfg)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                bgm_note = " + 无损完整原声 BGM" if has_orig_audio else ""
+                _append_panel_log(f"🎬 [长视频无缝拼接完成] 已合并 {k} 段生成完整 {dur_out}s 成片{bgm_note} -> {out_name}")
+                self._send_json({
+                    "ok": True,
+                    "filename": out_name,
+                    "duration_sec": dur_out,
+                    "segments": k,
+                    "has_orig_audio": has_orig_audio,
+                    "message": f"🎬 已自动无缝拼接 {k} 段为完整 {dur_out}s 成片{bgm_note} ({out_name})",
+                })
+            except Exception as ex_st:
+                self._send_json({"ok": False, "error": f"分段视频无缝拼接失败: {ex_st}"})
+            finally:
+                for tp in (tmp_src_st, tmp_out_st):
                     if tp and os.path.exists(tp):
                         try:
                             os.remove(tp)
@@ -20692,7 +23489,6 @@ p.wait()
             req_mode_chk = str(payload.get("mode") or "t2va").strip()
             mode_cn = {
                 "image": "01·4K生图/换装 (MiniMax-H3-Image)",
-                "qwen_image": "01·满血BF16生图/3D控姿势 (Qwen-Image-2.1)",
                 "avatar": "04·数字人说话",
                 "ref2va": "06·白模/动作迁移(Ref2VA)",
             }.get(req_mode_chk, "视频生成")
@@ -20764,19 +23560,93 @@ p.wait()
                             except Exception:
                                 return False
 
+                        def _pad_pose_canvas_to_aspect(im_pose, tgt_w: int, tgt_h: int):
+                            if im_pose is None or im_pose.size == 0 or tgt_w <= 0 or tgt_h <= 0:
+                                return None
+                            ih, iw = im_pose.shape[:2]
+                            if ih < 32 or iw < 32:
+                                return None
+                            src_ar = float(iw) / float(ih)
+                            tgt_ar = float(tgt_w) / float(tgt_h)
+                            if abs(src_ar - tgt_ar) / max(src_ar, tgt_ar) <= 0.10:
+                                return None
+                            cs = max(8, min(28, ih // 16, iw // 16))
+                            corners = np.concatenate([
+                                im_pose[0:cs, 0:cs].reshape(-1, 3),
+                                im_pose[0:cs, iw - cs:iw].reshape(-1, 3),
+                                im_pose[ih - cs:ih, 0:cs].reshape(-1, 3),
+                                im_pose[ih - cs:ih, iw - cs:iw].reshape(-1, 3),
+                            ], axis=0).astype(np.float32)
+                            if float(np.std(corners)) > 14.0:
+                                return None
+                            bg_u8 = np.median(corners, axis=0).clip(0, 255).astype(np.uint8)
+                            # 提取人物紧致包围盒，确保横画幅中头部自然留空（不顶天花板）、臀手脚落低贴地，半身图则无缝贴紧下边沿
+                            diff_bg = np.max(np.abs(im_pose.astype(np.int16) - bg_u8.astype(np.int16)), axis=2)
+                            fg_ys, fg_xs = np.where(diff_bg > 18)
+                            if len(fg_ys) >= 50:
+                                y0 = int(fg_ys.min())
+                                y1 = int(fg_ys.max()) + 1
+                                x0 = int(fg_xs.min())
+                                x1 = int(fg_xs.max()) + 1
+                            else:
+                                y0, y1, x0, x1 = 0, ih, 0, iw
+                            fg_crop = im_pose[y0:y1, x0:x1]
+                            fg_h, fg_w = fg_crop.shape[:2]
+                            touches_bottom = (y1 >= int(round(ih * 0.96)))
+
+                            if tgt_ar > src_ar:
+                                # 横版目标画幅（如 4:3 / 3:2 / 16:9 场景 + 2:3 竖版姿势）：
+                                # 全身/坐姿占画幅高度 ~76%（顶部留 ~19% 空间防顶天花板，底部留 ~5% 贴近地面）；半身切底图占 ~86% 且贴紧底边
+                                target_fill = 0.86 if touches_bottom else 0.76
+                                new_h = max(fg_h, int(round(fg_h / target_fill)))
+                                new_w = min(int(round(new_h * 2.35)), max(fg_w + 40, int(round(new_h * tgt_ar))))
+                                canvas = np.empty((new_h, new_w, 3), dtype=np.uint8)
+                                canvas[:, :] = bg_u8
+                                pad_x = max(0, (new_w - fg_w) // 2)
+                                if touches_bottom:
+                                    pad_y = max(0, new_h - fg_h)
+                                else:
+                                    bot_margin = max(8, int(round(new_h * 0.05)))
+                                    pad_y = max(0, min(new_h - fg_h, new_h - fg_h - bot_margin))
+                                canvas[pad_y:pad_y + fg_h, pad_x:pad_x + fg_w] = fg_crop
+                                return canvas
+
+                            # 竖版目标画幅（如 9:16 场景 + 4:3 横版姿势）：保持横向不裁切，人物自然落在中偏下位置贴地
+                            new_w = max(iw, int(round(fg_w / 0.88)))
+                            new_h = min(int(round(new_w * 2.35)), max(fg_h + 40, int(round(new_w / tgt_ar))))
+                            canvas = np.empty((new_h, new_w, 3), dtype=np.uint8)
+                            canvas[:, :] = bg_u8
+                            pad_x = max(0, (new_w - fg_w) // 2)
+                            if touches_bottom:
+                                pad_y = max(0, new_h - fg_h)
+                            else:
+                                bot_margin = max(12, int(round(new_h * 0.08)))
+                                pad_y = max(0, min(new_h - fg_h, new_h - fg_h - bot_margin))
+                            canvas[pad_y:pad_y + fg_h, pad_x:pad_x + fg_w] = fg_crop
+                            return canvas
+
+                        tgt_out_w = int(payload.get("width") or 0)
+                        tgt_out_h = int(payload.get("height") or 0)
+                        if (tgt_out_w <= 0 or tgt_out_h <= 0) and payload.get("resolution"):
+                            try:
+                                _rw, _rh = str(payload.get("resolution")).lower().split("x", 1)
+                                tgt_out_w, tgt_out_h = int(_rw), int(_rh)
+                            except Exception:
+                                tgt_out_w, tgt_out_h = 0, 0
+
                         raw_p_orig = raw_p
-                        m_add = re.search(r"Additional requirements:\s*([^.]+)", raw_p)
+                        m_add = re.search(r"Additional requirements:\s*(.+?)\.?$", raw_p, re.S)
                         add_tail = ""
                         if m_add:
                             add_txt = m_add.group(1).strip()
-                            if ("【姿势】" in add_txt or "【服饰】" in add_txt) or not any(k in add_txt for k in ("全身·标准", "全身·性感", "正面视角", "俯拍视角", "仰拍视角")):
+                            if add_txt and not re.match(r"^(?:【服饰】|【姿势】)", add_txt):
                                 add_tail = f" Additional requirements: {add_txt}."
 
                         if len(refs_in) == 2:
                             im0 = _decode_ref_im(refs_in[0])
                             app_det, _, _ = _ensure_biometric_swap_engine()
                             has_real_face_in_pic1 = bool(im0 is not None and len(app_det.get(im0)) > 0)
-                            if has_real_face_in_pic1:
+                            if has_real_face_in_pic1 and not payload.get("pose_first_fusion"):
                                 raw_p = (
                                     "Edit <Picture 1>. The person in <Picture 1> is <Subject 1>. "
                                     "The face and hairstyle in <Picture 2> is <Subject 2>. "
@@ -20785,137 +23655,155 @@ p.wait()
                                     "Do NOT add any jacket, coat, or extra clothing, and do NOT change the clothing or background of <Picture 1>."
                                     + add_tail
                                 )
-                            elif _is_wireframe_pose_im(im0):
+                            elif _is_wireframe_pose_im(im0) or payload.get("pose_first_fusion"):
                                 is_hb_2 = _is_half_body_pose_im(im0, raw_p_orig)
+                                try:
+                                    padded_p2 = _pad_pose_canvas_to_aspect(im0, tgt_out_w, tgt_out_h)
+                                    if padded_p2 is not None:
+                                        ok_p2, buf_p2 = cv2.imencode(".jpg", padded_p2, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                                        if ok_p2:
+                                            refs_in[0] = "data:image/jpeg;base64," + base64.b64encode(buf_p2.tobytes()).decode("ascii")
+                                            payload["ref_images_b64"] = refs_in
+                                except Exception:
+                                    pass
                                 framing_2 = "Generate a half-body / upper-body photorealistic portrait (from waist/hips up, strictly matching the half-body camera framing of <Picture 1>)" if is_hb_2 else "Generate a full-body photorealistic portrait"
                                 raw_p = (
-                                    "Edit <Picture 1>. The body posture, limb positions, and camera angle in the pose sketch <Picture 1> is <Subject 1>. "
+                                    "Edit <Picture 1>. The exact body posture, limb positions, and camera angle in <Picture 1> is <Subject 1>. "
                                     "The person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. "
-                                    f"{framing_2} of <Subject 2> from <Picture 2> posed in the exact body posture, arm/hand gesture, and camera angle <Subject 1> from <Picture 1>. "
-                                    "Render realistic human skin texture and natural clothing (do NOT draw mannequin wireframe sketch lines on the skin), keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background."
+                                    f"{framing_2} of <Subject 2> from <Picture 2> strictly locked to the exact body posture, arm/hand gesture, and camera angle <Subject 1> from <Picture 1>. "
+                                    "Render realistic human skin texture and natural clothing (ZERO wireframe sketch lines, ZERO clay mannequin texture), keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background."
                                     + add_tail
                                 )
                         elif len(refs_in) in (3, 4):
+                            # 姿势置顶模式：<Picture 1> = ③ 姿势图 (空间锁姿锚点)，<Picture 2> = ① 人脸，<Picture 3> = ② 服饰，<Picture 4> = ④ 场景
+                            pose_first_flag = bool(payload.get("pose_first_fusion"))
                             im0 = _decode_ref_im(refs_in[0])
                             im2 = _decode_ref_im(refs_in[2])
                             w0 = _is_wireframe_pose_im(im0)
                             w2 = _is_wireframe_pose_im(im2)
-                            if w0 and not w2:
+                            # 若旧缓存页面仍把姿势放在 <Picture 3> 且服装在 <Picture 1>，自动升级置顶姿势为 <Picture 1>
+                            if not pose_first_flag and w2 and not w0:
                                 refs_in[0], refs_in[2] = refs_in[2], refs_in[0]
                                 payload["ref_images_b64"] = refs_in
                                 im0, im2 = im2, im0
                                 w0, w2 = w2, w0
-                            if w2:
-                                # 核心防干扰机制 1：如果 <Picture 1> (服装参考图 im0) 是用户自己上传的【带真人模特头脸与发型的照片】（而非 PoseWear 无头服装卡），
-                                # 自动检测并擦除 <Picture 1> 中原模特的头脸与头发（还原为无头服装卡），彻底杜绝原模特的黑发/脸型或站姿抢占 <Picture 2> 的人脸与 <Picture 3> 的姿势！
-                                im0_work = im0.copy() if im0 is not None else None
-                                im0_modified = False
+                                pose_first_flag = True
+                            if pose_first_flag or w0:
+                                # 对 <Picture 3> (服装参考图 im2) 自动执行去原模特头脸与半身同步裁切，杜绝服装原模特脸型/站姿干扰！
+                                # 注意：当仅 3 张参考图且为「人脸+姿势+场景（无服装）」时，<Picture 3> 是场景图，禁止对场景图做去头或半身裁切。
+                                is_pic3_scene = (len(refs_in) == 3 and "background environment" in raw_p_orig)
+                                is_half_body_pose = _is_half_body_pose_im(im0, raw_p_orig)
+                                # 若 ③ 姿势底图（<Picture 1>）为纯色背景线稿/白模/深度图，且与目标画幅（如 ④ 横版场景图 3:2）比例差异较大，
+                                # 自动按纯底色无损等比扩展画布至目标长宽比，避免竖图硬塞横画幅导致人物变形或裁头截脚！
                                 try:
-                                    app_det, _, _ = _ensure_biometric_swap_engine()
-                                    outfit_faces = app_det.get(im0_work) if im0_work is not None else []
-                                    if outfit_faces:
-                                        of = max(outfit_faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-                                        oh, ow = im0_work.shape[:2]
-                                        ox1, oy1, ox2, oy2 = [float(v) for v in of.bbox]
-                                        ofw, ofh = max(10.0, ox2 - ox1), max(10.0, oy2 - oy1)
-                                        ocx = (ox1 + ox2) * 0.5
-                                        corner_patch = np.concatenate([
-                                            im0_work[0:min(40, oh), 0:min(40, ow)].reshape(-1, 3),
-                                            im0_work[0:min(40, oh), max(0, ow - 40):ow].reshape(-1, 3),
-                                        ], axis=0)
-                                        bg_col = np.median(corner_patch, axis=0).astype(np.float32)
-                                        head_mask = np.zeros((oh, ow), dtype=np.float32)
-                                        hx1 = max(0, int(round(ocx - ofw * 1.35)))
-                                        hx2 = min(ow, int(round(ocx + ofw * 1.35)))
-                                        hy1 = 0
-                                        hy2 = min(oh, int(round(oy2 + ofh * 0.12)))
-                                        head_mask[hy1:hy2, hx1:hx2] = 1.0
-                                        head_mask = cv2.GaussianBlur(head_mask, (45, 45), 16)[..., None]
-                                        im0_work = (im0_work.astype(np.float32) * (1.0 - head_mask) + bg_col * head_mask).clip(0, 255).astype(np.uint8)
-                                        im0_modified = True
+                                    padded_p = _pad_pose_canvas_to_aspect(im0, tgt_out_w, tgt_out_h)
+                                    if padded_p is not None:
+                                        ok_p, buf_p = cv2.imencode(".jpg", padded_p, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                                        if ok_p:
+                                            refs_in[0] = "data:image/jpeg;base64," + base64.b64encode(buf_p.tobytes()).decode("ascii")
+                                            payload["ref_images_b64"] = refs_in
                                 except Exception:
                                     pass
-
-                                # 核心防干扰机制 2：当 <Picture 3> (姿势图 im2) 是【半身·80% / 特写】半身姿势，而 <Picture 1> (服装图 im0) 是【带长靴与垂手拎包的全身服装图】时，
-                                # 自动将 <Picture 1> 同步裁切到上半身/腰臀部比例 (62% 高度) 并擦除腰侧低垂手提包，消除全身服装卡对半身双手姿势的画幅与手臂拉扯冲突！
-                                is_half_body_pose = _is_half_body_pose_im(im2, raw_p_orig)
-                                if is_half_body_pose and im0_work is not None:
+                                if not is_pic3_scene:
+                                    im_out_work = im2.copy() if im2 is not None else None
+                                    im_out_modified = False
                                     try:
-                                        oh, ow = im0_work.shape[:2]
-                                        if oh > ow * 1.15:
+                                        app_det, _, _ = _ensure_biometric_swap_engine()
+                                        outfit_faces = app_det.get(im_out_work) if im_out_work is not None else []
+                                        if outfit_faces:
+                                            of = max(outfit_faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+                                            oh, ow = im_out_work.shape[:2]
+                                            ox1, oy1, ox2, oy2 = [float(v) for v in of.bbox]
+                                            ofw, ofh = max(10.0, ox2 - ox1), max(10.0, oy2 - oy1)
+                                            ocx = (ox1 + ox2) * 0.5
                                             corner_patch = np.concatenate([
-                                                im0_work[0:min(40, oh), 0:min(40, ow)].reshape(-1, 3),
-                                                im0_work[0:min(40, oh), max(0, ow - 40):ow].reshape(-1, 3),
+                                                im_out_work[0:min(40, oh), 0:min(40, ow)].reshape(-1, 3),
+                                                im_out_work[0:min(40, oh), max(0, ow - 40):ow].reshape(-1, 3),
                                             ], axis=0)
-                                            bg_col_u8 = np.median(corner_patch, axis=0).astype(np.uint8)
-                                            im0_half = im0_work[:int(oh * 0.62), :].copy()
-                                            hh, hw = im0_half.shape[:2]
-                                            # 若胸肩高度 (y=28% oh) 的左右外侧 (x<29% ow 或 x>71% ow) 为纯背景，则擦除下半段腰侧垂挂的手提包避免拉扯手臂
-                                            y_chest = int(oh * 0.28)
-                                            left_chest_diff = float(np.mean(np.abs(im0_half[max(0, y_chest-10):min(hh, y_chest+10), :int(hw*0.29)].astype(np.float32) - bg_col_u8.astype(np.float32))))
-                                            if left_chest_diff < 18.0:
-                                                im0_half[int(oh * 0.44):hh, :int(hw * 0.29)] = bg_col_u8
-                                            right_chest_diff = float(np.mean(np.abs(im0_half[max(0, y_chest-10):min(hh, y_chest+10), int(hw*0.71):].astype(np.float32) - bg_col_u8.astype(np.float32))))
-                                            if right_chest_diff < 18.0:
-                                                im0_half[int(oh * 0.44):hh, int(hw * 0.71):] = bg_col_u8
-                                            im0_work = im0_half
-                                            im0_modified = True
+                                            bg_col = np.median(corner_patch, axis=0).astype(np.float32)
+                                            head_mask = np.zeros((oh, ow), dtype=np.float32)
+                                            hx1 = max(0, int(round(ocx - ofw * 1.35)))
+                                            hx2 = min(ow, int(round(ocx + ofw * 1.35)))
+                                            hy1 = 0
+                                            hy2 = min(oh, int(round(oy2 + ofh * 0.12)))
+                                            head_mask[hy1:hy2, hx1:hx2] = 1.0
+                                            head_mask = cv2.GaussianBlur(head_mask, (45, 45), 16)[..., None]
+                                            im_out_work = (im_out_work.astype(np.float32) * (1.0 - head_mask) + bg_col * head_mask).clip(0, 255).astype(np.uint8)
+                                            im_out_modified = True
                                     except Exception:
                                         pass
 
-                                if im0_modified and im0_work is not None:
-                                    ok_e, buf_e = cv2.imencode(".jpg", im0_work, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-                                    if ok_e:
-                                        refs_in[0] = "data:image/jpeg;base64," + base64.b64encode(buf_e.tobytes()).decode("ascii")
-                                        payload["ref_images_b64"] = refs_in
+                                    if is_half_body_pose and im_out_work is not None:
+                                        try:
+                                            oh, ow = im_out_work.shape[:2]
+                                            if oh > ow * 1.15:
+                                                corner_patch = np.concatenate([
+                                                    im_out_work[0:min(40, oh), 0:min(40, ow)].reshape(-1, 3),
+                                                    im_out_work[0:min(40, oh), max(0, ow - 40):ow].reshape(-1, 3),
+                                                ], axis=0)
+                                                bg_col_u8 = np.median(corner_patch, axis=0).astype(np.uint8)
+                                                im_half = im_out_work[:int(oh * 0.62), :].copy()
+                                                hh, hw = im_half.shape[:2]
+                                                y_chest = int(oh * 0.28)
+                                                left_chest_diff = float(np.mean(np.abs(im_half[max(0, y_chest-10):min(hh, y_chest+10), :int(hw*0.29)].astype(np.float32) - bg_col_u8.astype(np.float32))))
+                                                if left_chest_diff < 18.0:
+                                                    im_half[int(oh * 0.44):hh, :int(hw * 0.29)] = bg_col_u8
+                                                right_chest_diff = float(np.mean(np.abs(im_half[max(0, y_chest-10):min(hh, y_chest+10), int(hw*0.71):].astype(np.float32) - bg_col_u8.astype(np.float32))))
+                                                if right_chest_diff < 18.0:
+                                                    im_half[int(oh * 0.44):hh, int(hw * 0.71):] = bg_col_u8
+                                                im_out_work = im_half
+                                                im_out_modified = True
+                                        except Exception:
+                                            pass
 
-                                m_o_hint = re.search(r"accessories\s*(\([^)]+\))\s*in <Picture 1>", raw_p_orig)
-                                m_p_hint = re.search(r"camera angle\s*(\([^)]+\))\s*in <Picture 3>", raw_p_orig)
-                                o_hint_s = f" {m_o_hint.group(1)}" if m_o_hint else ""
-                                p_hint_s = f" {m_p_hint.group(1)}" if m_p_hint else ""
-                                framing_phrase = (
-                                    "Generate a half-body / upper-body photorealistic portrait (from waist/hips up, strictly matching the half-body camera framing of <Picture 3>)"
-                                    if is_half_body_pose
-                                    else "Generate a full-body photorealistic portrait"
-                                )
-                                outfit_scope = "the upper-body clothing outfit" if is_half_body_pose else "ONLY the exact complete clothing outfit and accessories"
+                                    if im_out_modified and im_out_work is not None:
+                                        ok_e, buf_e = cv2.imencode(".jpg", im_out_work, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                                        if ok_e:
+                                            refs_in[2] = "data:image/jpeg;base64," + base64.b64encode(buf_e.tobytes()).decode("ascii")
+                                            payload["ref_images_b64"] = refs_in
 
-                                if len(refs_in) == 4:
-                                    raw_p = (
-                                        f"Edit <Picture 1>. The complete clothing outfit and accessories{o_hint_s} in <Picture 1> is <Subject 1>. "
-                                        "The person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. "
-                                        f"The body posture, limb positions, and camera angle{p_hint_s} in the pose sketch <Picture 3> is <Subject 3>. "
-                                        "The real-world background environment, architecture, and ambient lighting in <Picture 4> is <Subject 4>. "
-                                        f"{framing_phrase} of <Subject 2> from <Picture 2> wearing {outfit_scope} <Subject 1> from <Picture 1> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 1>, and do NOT use the standing/sitting arm posture of <Picture 1>), strictly posed in the exact body posture, arm/hand gesture, and camera angle <Subject 3> from <Picture 3> (both hands and arms must strictly follow <Picture 3>), placed naturally inside the background environment <Subject 4> (<Picture 4>) with realistic spatial perspective, grounded shadows, and ambient lighting matching <Picture 4>. "
-                                        "Render realistic human skin texture (do NOT draw mannequin wireframe sketch lines on the skin), keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged."
-                                        + add_tail
+                                # 若前端已经发来了新的姿势置顶提示词，直接使用；仅当旧缓存页面发来旧版服装置顶提示词时由后端自动升级改写
+                                if "transforming the pose template <Subject 1> in <Picture 1>" not in raw_p_orig and "strictly locked to the exact body silhouette" not in raw_p_orig:
+                                    m_o_hint = re.search(r"accessories\s*(\([^)]+\))\s*in <Picture [13]>", raw_p_orig)
+                                    m_p_hint = re.search(r"camera angle\s*(\([^)]+\))\s*in (?:the pose sketch )?<Picture [13]>", raw_p_orig)
+                                    o_hint_s = f" {m_o_hint.group(1)}" if m_o_hint else ""
+                                    p_hint_s = f" {m_p_hint.group(1)}" if m_p_hint else ""
+                                    framing_phrase = (
+                                        "Generate a half-body / upper-body photorealistic DSLR portrait (from waist/hips up, strictly matching the exact camera framing and pose of <Picture 1>)"
+                                        if is_half_body_pose
+                                        else "Generate a full-body photorealistic DSLR portrait"
                                     )
-                                else:
-                                    raw_p = (
-                                        f"Edit <Picture 1>. The complete clothing outfit and accessories{o_hint_s} in <Picture 1> is <Subject 1>. "
-                                        "The person (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. "
-                                        f"The body posture, limb positions, and camera angle{p_hint_s} in the pose sketch <Picture 3> is <Subject 3>. "
-                                        f"{framing_phrase} of <Subject 2> from <Picture 2> wearing {outfit_scope} <Subject 1> from <Picture 1> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 1>, and do NOT use the standing/sitting arm posture of <Picture 1>), strictly posed in the exact body posture, arm/hand gesture, and camera angle <Subject 3> from <Picture 3> (both hands and arms must strictly follow <Picture 3>). "
-                                        "Render realistic human skin texture (do NOT draw mannequin wireframe sketch lines on the skin), keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background."
-                                        + add_tail
-                                    )
+                                    outfit_scope = "the upper-body clothing outfit" if is_half_body_pose else "ONLY the exact complete clothing outfit and accessories"
+                                    if len(refs_in) == 4:
+                                        raw_p = (
+                                            f"Edit <Picture 1>. The exact body pose, limb geometry, leg and knee positions, foot placement, torso facing direction, arm and hand gestures, head tilt, and camera angle{p_hint_s} of the figure in <Picture 1> is <Subject 1>. "
+                                            "The real woman (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. "
+                                            f"The complete clothing outfit, stockings, shoes, and accessories{o_hint_s} in <Picture 3> is <Subject 3> (extract ONLY the garment design, fabric, color, and footwear from <Picture 3>; strictly do NOT copy the standing posture or grey background of <Picture 3>). "
+                                            "The exact indoor/outdoor room background, floor, walls, furniture, color temperature, and directional sunlight lighting in <Picture 4> is <Subject 4>. "
+                                            f"{framing_phrase} transforming the pose template <Subject 1> in <Picture 1> into the real photorealistic woman <Subject 2> from <Picture 2>, preserving the 100% pixel-accurate body posture, exact bent/raised knee angles, torso orientation, head angle, arm and hand placement, and exact camera viewpoint of <Picture 1> without turning her sideways or changing the pose. "
+                                            f"Dress her in {outfit_scope} <Subject 3> from <Picture 3> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 3>). "
+                                            "Completely replace the blank white/grey background of <Picture 1> by naturally adapting the camera height, focal distance, and floor horizon of <Subject 4> (<Picture 4>) to match the exact pose and camera viewpoint of <Picture 1> so the room floor extends seamlessly underneath her hips, supporting hand, knees, and feet with realistic physical weight and grounded contact shadows — NEVER floating in mid-air and NEVER pasted oversized against the ceiling or wardrobe. Keep the authentic room materials, wardrobe/walls, bed/furniture elements, warm directional sunlight beams, and natural ambient color palette of <Picture 4> in realistic human-scale photographic perspective. "
+                                            "Render 100% real photographic human skin, natural hair, and realistic fabric drape with ZERO black sketch lines, ZERO wireframe outlines, and ZERO clay mannequin texture, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged."
+                                            + add_tail
+                                        )
+                                    else:
+                                        raw_p = (
+                                            f"Edit <Picture 1>. The exact body pose, limb geometry, leg and knee positions, foot placement, torso facing direction, arm and hand gestures, head tilt, and camera angle{p_hint_s} of the figure in <Picture 1> is <Subject 1>. "
+                                            "The real woman (exact face, facial features, slim V-shaped oval face contour, hairstyle, and natural expression) in <Picture 2> is <Subject 2>. "
+                                            f"The complete clothing outfit, stockings, shoes, and accessories{o_hint_s} in <Picture 3> is <Subject 3> (extract ONLY the garment design, fabric, color, and footwear from <Picture 3>; strictly do NOT copy the standing posture of <Picture 3>). "
+                                            f"{framing_phrase} transforming the pose template <Subject 1> in <Picture 1> into the real photorealistic woman <Subject 2> from <Picture 2>, preserving the 100% pixel-accurate body posture, exact bent/raised knee angles, torso orientation, head angle, arm and hand placement, and exact camera viewpoint of <Picture 1>. "
+                                            f"Dress her in {outfit_scope} <Subject 3> from <Picture 3> (do NOT add any extra jacket, coat, or outer clothing not present in <Picture 3>). "
+                                            "Render 100% real photographic human skin, natural hair, and realistic fabric drape with ZERO black sketch lines, ZERO wireframe outlines, and ZERO clay mannequin texture, keeping <Subject 2>'s exact face and hairstyle from <Picture 2> 100% unchanged in a clean studio background."
+                                            + add_tail
+                                        )
                     except Exception:
                         pass
                 payload["prompt"] = raw_p
                 sheet_tag = " · 📐AusBoss四视图定妆卡" if payload.get("turnaround_sheet") else ""
+                img_bc = max(1, min(4, int(payload.get("batch_count") or 1)))
+                bc_tag = f" · 连抽 {img_bc}张" if img_bc > 1 else ""
                 _append_panel_log(
-                    f"📸 [提交 4K 写真/换装任务{sheet_tag}] 分辨率 {payload.get('resolution', '3552x4736')} · 6步蒸馏直出 · 参考图 {len(payload.get('ref_images_b64') or [])}张"
-                )
-            elif req_mode == "qwen_image":
-                pose_fn = str(payload.get("qwen_pose_file") or "").strip()
-                if pose_fn and not payload.get("qwen_pose_b64"):
-                    pose_p = BASE_DIR / ".qwen_pose_library" / "images" / os.path.basename(pose_fn)
-                    if pose_p.is_file():
-                        payload["qwen_pose_b64"] = "data:image/webp;base64," + base64.b64encode(pose_p.read_bytes()).decode("ascii")
-                q_sub = str(payload.get("qwen_sub_mode") or "t2i")
-                q_base = "ChatR无审查BF16" if str(payload.get("qwen_base_model") or "chatr") == "chatr" else "官方BF16"
-                _append_panel_log(
-                    f"🎨 [提交 Qwen-Image-2.1 任务] {q_base} · 模式:{q_sub} · {payload.get('resolution', '1152x1728')} · {payload.get('steps', 50)}步 · CFG {payload.get('cfg', 2.5)}"
+                    f"📸 [提交 4K 写真/换装任务{sheet_tag}] 分辨率 {payload.get('resolution', '3552x4736')} · 6步蒸馏直出{bc_tag} · 参考图 {len(payload.get('ref_images_b64') or [])}张"
                 )
             else:
                 if req_mode == "ref2va":
@@ -20994,10 +23882,9 @@ p.wait()
                     )
             engine_mismatch = (
                 (req_mode == "image" and active_folder != "MiniMax-H3-Image")
-                or (req_mode == "qwen_image" and active_folder != "Qwen-Image-2.1-Uncensored")
                 or (req_mode == "avatar" and not active_folder.startswith("LongCat-Video-Avatar"))
                 or (req_mode == "ref2va" and active_folder != "MiniMax-H3-Ref2VA")
-                or (req_mode not in ("image", "qwen_image", "avatar", "ref2va") and (active_folder in ("MiniMax-H3-Image", "Qwen-Image-2.1-Uncensored", "MiniMax-H3-Ref2VA") or not active_folder.startswith("MiniMax-H3")))
+                or (req_mode not in ("image", "avatar", "ref2va") and (active_folder in ("MiniMax-H3-Image", "MiniMax-H3-Ref2VA") or not active_folder.startswith("MiniMax-H3")))
             )
             req_data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
@@ -21070,10 +23957,9 @@ p.wait()
 
             if need_auto_switch:
                 want_image = (req_mode == "image")
-                want_qwen_image = (req_mode == "qwen_image")
                 want_ref2va = (req_mode == "ref2va")
-                want_avatar = (req_mode == "avatar") or (not want_image and not want_qwen_image and not want_ref2va and active_folder.startswith("LongCat-Video-Avatar") and req_mode not in ("t2va", "fl2va"))
-                want_eng = "qwen-image-2.1" if want_qwen_image else ("minimax-h3-image" if want_image else ("longcat-avatar" if want_avatar else ("minimax-h3-ref2va" if want_ref2va else "minimax-h3")))
+                want_avatar = (req_mode == "avatar") or (not want_image and not want_ref2va and active_folder.startswith("LongCat-Video-Avatar") and req_mode not in ("t2va", "fl2va"))
+                want_eng = "minimax-h3-image" if want_image else ("longcat-avatar" if want_avatar else ("minimax-h3-ref2va" if want_ref2va else "minimax-h3"))
                 if not remote_already_loading and not engine_mismatch:
                     try:
                         with urllib.request.urlopen("http://127.0.0.1:30000/health", timeout=6) as hr:
@@ -21094,9 +23980,7 @@ p.wait()
                 _PENDING_VIDEO_JOB["payload"] = payload
                 _PENDING_VIDEO_JOB["error"] = ""
                 _PENDING_VIDEO_JOB["started_at"] = time.time()
-                if want_qwen_image:
-                    target_label = "Qwen-Image-2.1 (满血BF16破限 + 3D人偶控姿势)"
-                elif want_image:
+                if want_image:
                     target_label = "MiniMax-H3-Image (4K无审查黄金铁三角)"
                 elif want_avatar:
                     target_label = "LongCat-Avatar-1.6 (INT8版)" if is_t4_account else "LongCat-Video-Avatar-1.6"
@@ -21119,16 +24003,7 @@ p.wait()
                     else f"🔄 [自动切换引擎] 检测到当前未运行 {target_label}，正在自动加载并在就绪后立即执行任务..."
                 )
                 if not already_deploying and not remote_already_loading:
-                    if want_qwen_image:
-                        _start_deploy_background(
-                            repo="chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
-                            folder="Qwen-Image-2.1-Uncensored",
-                            pattern="*.safetensors",
-                            ctx=262144,
-                            gpu="G4",
-                            download_only=False,
-                        )
-                    elif want_image:
+                    if want_image:
                         _start_deploy_background(
                             repo="Comfy-Org/MiniMax-H3-Image",
                             folder="MiniMax-H3-Image",
@@ -21847,7 +24722,7 @@ p.wait()
                 req_im = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
                 raw_bytes = urllib.request.urlopen(req_im, timeout=25).read()
 
-                if target in ("FUSION_SLOT_0", "FUSION_TARGET", "FUSION_OUTFIT", "FUSION_POSE", "QWEN_CHAR_SLOT", "QWEN_POSE_SLOT", "REF2VA_PIC_0", "REF2VA_PIC_1", "REF2VA_PIC_2", "REF2VA_PIC_3"):
+                if target in ("FUSION_SLOT_0", "FUSION_TARGET", "FUSION_OUTFIT", "FUSION_POSE", "REF2VA_PIC_0", "REF2VA_PIC_1", "REF2VA_PIC_2", "REF2VA_PIC_3"):
                     from PIL import Image
                     im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
                     buf = io.BytesIO()
@@ -21858,7 +24733,7 @@ p.wait()
                         _append_panel_log(f"🕺 [衣姿PoseWear库] 已加载高清参考图 #{item_id} 至【06 · 白模/动作迁移】<Picture {p_idx}>")
                     else:
                         slot_lbl = "① 人脸槽" if target == "FUSION_SLOT_0" else ("③ 姿势动作槽" if target == "FUSION_POSE" else "② 服饰穿搭槽")
-                        _append_panel_log(f"👗 [衣姿PoseWear库] 已加载高清参考图 #{item_id} 至【02 · 角色合成】{slot_lbl}")
+                        _append_panel_log(f"👗 [衣姿PoseWear库] 已加载高清参考图 #{item_id} 至【01 · 图像与换装】{slot_lbl}")
                     self._send_json({"ok": True, "target": target, "id": item_id, "image_b64": b64_str})
                     return
 
