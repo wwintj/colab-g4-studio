@@ -1168,16 +1168,17 @@ def _pull_glm53_dual_disk_if_possible(folder_name: str, target_dir: str) -> bool
         if last_tot_done < 0 or (done_b - last_tot_done) >= 2 * 1024 * 1024:
             last_tot_done = done_b
             last_tot_prog_ts = time.time()
-        elif (time.time() - last_tot_prog_ts) >= 55.0:
-            log("  ⚠️ [GLM 双盘防卡死] 检测到云盘双路连续 55s 零进展，回退单路续传...")
+        elif (time.time() - last_tot_prog_ts) >= 110.0:
+            log("  ⚠️ [GLM 双盘防卡死] 检测到云盘双路连续 110s 零进展，中止卡顿流并仅续传剩余分片...")
             with st_lock:
                 for k_p in ("shm", "nvme"):
-                    pr = st_map[k_p].get("proc")
-                    if pr and pr.poll() is None:
-                        try:
-                            pr.terminate()
-                        except Exception:
-                            pass
+                    if not st_map[k_p]["finished"]:
+                        pr = st_map[k_p].get("proc")
+                        if pr and pr.poll() is None:
+                            try:
+                                pr.terminate()
+                            except Exception:
+                                pass
             break
         pct = min(99, int(done_b * 100.0 / tot_b))
         done_g = done_b / (1024 ** 3)
@@ -1190,27 +1191,71 @@ def _pull_glm53_dual_disk_if_possible(folder_name: str, target_dir: str) -> bool
     th_shm.join()
     th_nvme.join()
 
-    # 将内存盘分片透明软链进 target_dir（exl3_pack.py 无缝识别全部分片！）
-    for rp, _ in shm_files:
-        src_p = os.path.join(shm_dir, rp)
-        dst_p = os.path.join(target_dir, rp)
-        if os.path.isfile(src_p):
-            if os.path.islink(dst_p):
-                if os.readlink(dst_p) != src_p:
-                    os.unlink(dst_p)
-                    os.symlink(src_p, dst_p)
-            elif os.path.exists(dst_p):
-                try:
-                    os.remove(dst_p)
-                    os.symlink(src_p, dst_p)
-                except Exception:
-                    pass
-            else:
-                os.symlink(src_p, dst_p)
+    # 若内存盘 76G 已完整拉完、仅系统盘(/content)尾段卡顿/报错，则只稳态续传系统盘剩余分片（绝不重拉内存盘已完分片！）
+    if st_map["shm"]["rc"] == 0 and st_map["nvme"]["rc"] != 0:
+        log(f"  ♻️ [GLM 断点续传] 内存盘 {shm_gb_lbl}G 已完整就绪，仅对 /content 剩余未完分片启用 4×2 稳态续传...")
+        cmd_nvme_retry = [
+            "rclone", "copy", remote_src, target_dir,
+            "--config", rc_conf,
+            "--transfers", "4", "--multi-thread-streams", "2",
+            "--multi-thread-cutoff", "64M", "--buffer-size", "16M", "--drive-chunk-size", "128M",
+            "--drive-pacer-min-sleep", "20ms", "--timeout", "45s", "--contimeout", "20s",
+            "--size-only", "--stats", "2s", "--stats-one-line", "-v",
+            "--exclude", "maya_bin_*.tar.gz", "--exclude", "pack/**",
+        ]
+        for rp, _ in shm_files:
+            cmd_nvme_retry.extend(["--exclude", f"/{rp}"])
+        with st_lock:
+            st_map["nvme"]["finished"] = False
+            st_map["nvme"]["rc"] = 1
+            st_map["nvme"]["spd"] = 0.0
+        th_retry = __import__("threading").Thread(target=_run_glm_stream, args=("nvme", cmd_nvme_retry), daemon=True)
+        th_retry.start()
+        while th_retry.is_alive():
+            time.sleep(2.0)
+            with st_lock:
+                tot_b = max(1.0, st_map["shm"]["tot"] + st_map["nvme"]["tot"])
+                done_b = min(tot_b, st_map["shm"]["done"] + st_map["nvme"]["done"])
+                spd_b = st_map["nvme"]["spd"]
+            pct = min(99, int(done_b * 100.0 / tot_b))
+            done_g = done_b / (1024 ** 3)
+            tot_g = tot_b / (1024 ** 3)
+            spd_m = spd_b / (1024 ** 2)
+            spd_str = f"{spd_m/1024.0:.2f} GiB/s" if spd_m >= 1024.0 else f"{spd_m:.1f} MiB/s"
+            log(f"  [云盘极速预热] {folder_name}: {pct}% ({done_g:.2f} GiB/{tot_g:.2f} GiB, {spd_str} · 内存盘{shm_gb_lbl}G已就绪·续传)")
+        th_retry.join()
 
     if st_map["shm"]["rc"] == 0 and st_map["nvme"]["rc"] == 0:
+        # 将内存盘分片透明软链进 target_dir（exl3_pack.py 无缝识别全部分片！）
+        for rp, _ in shm_files:
+            src_p = os.path.join(shm_dir, rp)
+            dst_p = os.path.join(target_dir, rp)
+            if os.path.isfile(src_p):
+                if os.path.islink(dst_p):
+                    if os.readlink(dst_p) != src_p:
+                        os.unlink(dst_p)
+                        os.symlink(src_p, dst_p)
+                elif os.path.exists(dst_p):
+                    try:
+                        os.remove(dst_p)
+                        os.symlink(src_p, dst_p)
+                    except Exception:
+                        pass
+                else:
+                    os.symlink(src_p, dst_p)
         log(f"  [云盘极速预热] {folder_name}: 100% (双盘并行完成 · 内存盘{shm_gb_lbl}G+系统盘透明合并, 已就绪)")
         return True
+
+    # 若仍需回退单路全量拉取至 /content，务必先清空 /dev/shm 孤儿分片避免后续 Maya 加载 OOM！
+    try:
+        for rp, _ in shm_files:
+            dst_p = os.path.join(target_dir, rp)
+            if os.path.islink(dst_p):
+                os.unlink(dst_p)
+        if os.path.isdir(shm_dir):
+            shutil.rmtree(shm_dir, ignore_errors=True)
+    except Exception:
+        pass
     return False
 
 

@@ -5946,7 +5946,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="progress-fill green" id="taskProgressBar" style="width:100%;transition:width 0.35s ease;"></div>
     </div>
   </div>
-  <pre class="log-box" id="logBox">等待操作... 你可以点击上方「🔄 刷新显存与硬盘」、「▶️ 一键开机 / 启动服务」或「🛑 关闭服务器」。</pre>
+  <div style="position:relative;">
+    <pre class="log-box" id="logBox">等待操作... 你可以点击上方「🔄 刷新显存与硬盘」、「▶️ 一键开机 / 启动服务」或「🛑 关闭服务器」。</pre>
+    <button type="button" id="btnLogBoxToBottom" onclick="scrollLogBoxToBottom()" style="display:none;position:absolute;right:16px;bottom:12px;z-index:5;padding:4px 10px;border-radius:999px;border:1px solid rgba(56,189,248,0.65);background:rgba(15,23,42,0.92);color:#7dd3fc;font-size:11.5px;font-weight:700;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,0.45);backdrop-filter:blur(4px);">⬇ 回到底部</button>
+  </div>
 </div>
 
 <!-- 添加自定义 HuggingFace 模型仓库 模态弹窗 (对齐 EasyColab) -->
@@ -7843,30 +7846,98 @@ async function clearDeployLogs() {
   } catch (e) {}
 }
 
+function _syncLogBoxScrollLockUi(box) {
+  if (!box) return;
+  const dist = Math.max(0, box.scrollHeight - box.scrollTop - box.clientHeight);
+  const pinnedUp = dist > 28;
+  window._logBoxUserPinnedUp = pinnedUp;
+  const btn = document.getElementById('btnLogBoxToBottom');
+  if (btn) btn.style.display = pinnedUp ? 'inline-flex' : 'none';
+}
+
+function _bindLogBoxSmartScroll(box) {
+  if (!box || box.getAttribute('data-smart-scroll-bound') === '1') return;
+  box.setAttribute('data-smart-scroll-bound', '1');
+  box.addEventListener('scroll', () => {
+    if (window._logBoxAutoScrolling) return;
+    _syncLogBoxScrollLockUi(box);
+  }, { passive: true });
+  const _startDrag = () => { window._logBoxPointerDown = true; };
+  const _endDrag = () => {
+    if (window._logBoxPointerDown) {
+      window._logBoxPointerDown = false;
+      _syncLogBoxScrollLockUi(box);
+    }
+  };
+  box.addEventListener('pointerdown', _startDrag, { passive: true });
+  box.addEventListener('mousedown', _startDrag, { passive: true });
+  box.addEventListener('touchstart', _startDrag, { passive: true });
+  window.addEventListener('pointerup', _endDrag, { passive: true });
+  window.addEventListener('pointercancel', _endDrag, { passive: true });
+  window.addEventListener('mouseup', _endDrag, { passive: true });
+  window.addEventListener('touchend', _endDrag, { passive: true });
+}
+
+function scrollLogBoxToBottom() {
+  const box = document.getElementById('logBox');
+  if (!box) return;
+  window._logBoxUserPinnedUp = false;
+  window._logBoxPointerDown = false;
+  window._logBoxAutoScrolling = true;
+  box.scrollTop = box.scrollHeight;
+  setTimeout(() => { window._logBoxAutoScrolling = false; }, 60);
+  const btn = document.getElementById('btnLogBoxToBottom');
+  if (btn) btn.style.display = 'none';
+}
+
 async function pollLogs() {
   try {
     const r = await fetch('/api/logs');
     const d = await r.json();
     _syncLocalMediaSig(d.local_media_sig);
     const box = document.getElementById('logBox');
-    if (d.logs && d.logs.length > 0) {
+    if (box) _bindLogBoxSmartScroll(box);
+    if (box && d.logs && d.logs.length > 0) {
       const fullTxt = d.logs.join('\n');
-      box.innerText = fullTxt;
-      box.scrollTop = box.scrollHeight;
+      if (fullTxt !== window._lastLogBoxTxt) {
+        const prevTop = box.scrollTop;
+        const distBefore = Math.max(0, box.scrollHeight - box.scrollTop - box.clientHeight);
+        const shouldFollow = !window._logBoxUserPinnedUp && !window._logBoxPointerDown && (distBefore <= 36 || !window._logBoxInitScrolled);
+        window._logBoxAutoScrolling = true;
+        box.textContent = fullTxt;
+        window._lastLogBoxTxt = fullTxt;
+        if (shouldFollow) {
+          box.scrollTop = box.scrollHeight;
+          window._logBoxInitScrolled = true;
+        } else {
+          box.scrollTop = prevTop;
+        }
+        setTimeout(() => { window._logBoxAutoScrolling = false; }, 40);
+        const btn = document.getElementById('btnLogBoxToBottom');
+        if (btn) btn.style.display = shouldFollow ? 'none' : 'inline-flex';
+      }
     }
     if (dramaPollTimer) {
       return;
     }
     if (d.logs && d.logs.length > 0) {
 
-      // 解析最新一条任务状态：部署运行期间始终独立提取最新下载/预热/装载进度，防止被自动切换日志截断或互相覆盖闪烁
+      // 解析最新一条任务状态：部署运行期间始终独立提取最新下载/预热/装载进度，映射为 0%→100% 连续总进度（不再分阶段回跳归零）
       let latestDeployMatch = null;
       let latestDeployPostStage = null;
+      let latestDeployPostKind = '';
       let latestRetryState = null;
+      let deployRunStartIdx = -1;
+      let isDownloadOnlyRun = false;
       for (let i = d.logs.length - 1; i >= 0; i--) {
         const line = d.logs[i];
-        if (line.includes('开始执行 [一键部署与加载模型]')) {
+        if (line.includes('开始执行 [一键部署与加载模型]') || line.includes('开始执行 [仅下载')) {
+          deployRunStartIdx = i;
+          if (line.includes('仅下载') || line.includes('download_only')) isDownloadOnlyRun = true;
           break;
+        }
+        if (line.includes('--download-only') || line.includes('仅下载保存至云盘')) {
+          isDownloadOnlyRun = true;
         }
         if (!latestRetryState) {
           const mrWait = line.match(/\[持续抢卡\s*·\s*第\s*(\d+)\s*次未分配到\s*([A-Z0-9]+)\].*?(\d+)\s*秒后自动退避重试/);
@@ -7879,8 +7950,14 @@ async function pollLogs() {
             }
           }
         }
-        if (!latestDeployPostStage && /正在(拉取最新 ComfyUI|检查 ComfyUI 运行依赖|启动 Cloudflare Tunnel|安装 cloudflared)/.test(line)) {
-          latestDeployPostStage = line.replace(/^\[\d{2}:\d{2}:\d{2}\]\s*/, '').trim();
+        if (!latestDeployPostStage) {
+          if (/正在(启动 Cloudflare Tunnel|安装 cloudflared|挂载 IndexTTS-2)/.test(line)) {
+            latestDeployPostStage = line.replace(/^\[\d{2}:\d{2}:\d{2}\]\s*/, '').trim();
+            latestDeployPostKind = 'tunnel';
+          } else if (/正在(执行零拷贝 EXL3|拉取最新 ComfyUI|检查 ComfyUI 运行依赖|将 GLM-5\.3-Flash)/.test(line)) {
+            latestDeployPostStage = line.replace(/^\[\d{2}:\d{2}:\d{2}\]\s*/, '').trim();
+            latestDeployPostKind = 'prep';
+          }
         }
         const m = line.match(/\[(HF 下载|云盘极速预热|云盘同步|显存装载)\]\s+([^:]+):\s+(\d+)%\s+\(([^,]+),\s*([^)]+)\)/);
         if (m) {
@@ -8198,20 +8275,45 @@ async function pollLogs() {
         const fname = rawFname
           .replace(/\((\d+\/\d+)\s*·\s*[^)]+\)/g, '($1 个核心组件)')
           .replace(/([a-zA-Z0-9_.-]{14})[a-zA-Z0-9_.-]{12,}([a-zA-Z0-9_.-]{10})/g, '$1...$2');
-        const pct = parseInt(latestDeployMatch[3], 10);
+        const stagePct = Math.max(0, Math.min(100, parseInt(latestDeployMatch[3], 10) || 0));
         const gbStr = latestDeployMatch[4];
         const spdStr = latestDeployMatch[5];
-        const icon = stage === '显存装载' ? '🎮' : '⏳';
-        if (d.running && pct >= 100 && stage !== '显存装载' && latestDeployPostStage) {
-          pLabel.innerText = `🎮 [环境与显存装载] ${latestDeployPostStage}`;
+
+        // 统一总进度映射 (0% → 100% 连续推进，不因切换阶段而倒退归零)：
+        // 正常启动：分配/环境 0~5% → 云盘预热/HF下载 5~60% → 打包/依赖 60~65% → 显存装载 65~96% → 隧道就绪 96~99% → 100%
+        // 仅下载至云盘：HF下载 5~70% → 云盘同步 70~98% → 100%
+        let totalPct = stagePct;
+        let showPostStage = false;
+        if (isDownloadOnlyRun) {
+          if (stage === 'HF 下载') totalPct = Math.round(5 + stagePct * 0.65);
+          else if (stage === '云盘同步') totalPct = Math.round(70 + stagePct * 0.28);
+          else totalPct = Math.round(5 + stagePct * 0.90);
+        } else if (d.running && latestDeployPostStage && latestDeployPostKind === 'tunnel') {
+          totalPct = 98;
+          showPostStage = true;
+        } else if (stage === '显存装载') {
+          totalPct = Math.round(65 + stagePct * 0.31);
+        } else if (d.running && latestDeployPostStage && latestDeployPostKind === 'prep' && stagePct >= 95) {
+          totalPct = 63;
+          showPostStage = true;
+        } else {
+          // HF 下载 / 云盘极速预热 / 云盘同步
+          totalPct = Math.round(5 + stagePct * 0.55);
+        }
+        totalPct = Math.max(1, Math.min(99, totalPct));
+
+        const icon = (stage === '显存装载' || showPostStage) ? '🎮' : '⏳';
+        if (showPostStage) {
+          const postTag = latestDeployPostKind === 'tunnel' ? '隧道就绪' : '权重打包/环境';
+          pLabel.innerText = `${icon} 总进度 ${totalPct}% · [${postTag}] ${latestDeployPostStage}`;
           pSpeed.innerText = `${gbStr} · 正在启动推理引擎`;
         } else {
-          pLabel.innerText = `${icon} [${stage}] ${fname}: ${pct}%`;
+          pLabel.innerText = `${icon} 总进度 ${totalPct}% · [${stage} ${stagePct}%] ${fname}`;
           pSpeed.innerText = `${gbStr} · ${spdStr.includes('复用') || spdStr.includes('已就绪') ? spdStr : ('速度 ' + spdStr)}`;
         }
         pBar.style.background = '';
-        pBar.className = stage === '显存装载' ? 'progress-fill green' : 'progress-fill';
-        pBar.style.width = `${Math.min(100, pct)}%`;
+        pBar.className = (stage === '显存装载' || latestDeployPostKind === 'tunnel') ? 'progress-fill green' : 'progress-fill';
+        pBar.style.width = `${totalPct}%`;
         if (stage === '显存装载') {
           const vramFromSpd = spdStr.match(/VRAM\s+([\d.]+)\/([\d.]+)G/i);
           const vm = vramFromSpd || gbStr.match(/([\d.]+)\/([\d.]+)/);
@@ -8221,8 +8323,8 @@ async function pollLogs() {
             const vPct = Math.min(100, Math.round((usedV / totV) * 100));
             document.getElementById('gpuVal').innerText = `${usedV.toFixed(1)} / ${totV.toFixed(1)} GB (${vPct}%)`;
             document.getElementById('gpuSub').innerText = vramFromSpd
-              ? `正在装填权重至显存+内存 (${gbStr} · ${pct}%)...`
-              : `正在将模型权重与 KV 缓存装入 GPU 显存 (${pct}%)...`;
+              ? `正在装填权重至显存+内存 (${gbStr} · ${stagePct}%)...`
+              : `正在将模型权重与 KV 缓存装入 GPU 显存 (${stagePct}%)...`;
             document.getElementById('gpuBar').style.width = `${vPct}%`;
           }
         }
@@ -11574,9 +11676,11 @@ function _abLog(msg) {
   if (_abState.logs.length > 80) _abState.logs = _abState.logs.slice(-80);
   const el = document.getElementById('abModalRunLogWrap');
   if (el) {
+    const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 36 || el.style.display === 'none';
+    const prevTop = el.scrollTop;
     el.style.display = 'block';
     el.textContent = _abState.logs.join('\n');
-    el.scrollTop = el.scrollHeight;
+    el.scrollTop = nearBottom ? el.scrollHeight : prevTop;
   }
 }
 
@@ -17044,9 +17148,11 @@ function _r2abLog(msg) {
   if (_r2abState.logs.length > 60) _r2abState.logs = _r2abState.logs.slice(-60);
   const el = document.getElementById('r2abRunLog');
   if (el) {
+    const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 36 || el.style.display === 'none';
+    const prevTop = el.scrollTop;
     el.style.display = 'block';
     el.textContent = _r2abState.logs.join('\n');
-    el.scrollTop = el.scrollHeight;
+    el.scrollTop = nearBottom ? el.scrollHeight : prevTop;
   }
 }
 
@@ -20677,6 +20783,9 @@ setInterval(() => { if (typeof refreshTgStatusUI === 'function') refreshTgStatus
     e.stopPropagation();
     if (maxScroll > 0 && dy !== 0) {
       targetBox.scrollTop = Math.max(0, Math.min(maxScroll, targetBox.scrollTop + dy));
+      if (targetBox.id === 'logBox' && typeof _syncLogBoxScrollLockUi === 'function') {
+        _syncLogBoxScrollLockUi(targetBox);
+      }
     }
   }, { passive: false, capture: true });
 })();
