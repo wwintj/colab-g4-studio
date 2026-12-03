@@ -958,6 +958,87 @@ def _load_endpoint_cfg() -> Dict[str, Any]:
     }
 
 
+_PEER_SYNC_LOCK = threading.Lock()
+_LAST_PEER_PUSH_SIG = ""
+_PEER_SYNC_LAN_BLOCKED_LOGGED = False
+
+
+def _get_peer_panel_url() -> str:
+    return (os.environ.get("EASYCOLAB_PEER_PANEL_URL") or "").strip().rstrip("/")
+
+
+def _get_peer_gateway_url() -> str:
+    explicit = (os.environ.get("EASYCOLAB_PEER_GATEWAY_URL") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    peer = _get_peer_panel_url()
+    if not peer:
+        return ""
+    try:
+        u = urllib.parse.urlparse(peer)
+        if u.hostname:
+            return f"{u.scheme or 'http'}://{u.hostname}:30000"
+    except Exception:
+        pass
+    return ""
+
+
+def _push_endpoint_to_peer_async(cfg: Dict[str, Any], force: bool = False):
+    peer_url = _get_peer_panel_url()
+    if not peer_url:
+        return
+    try:
+        import socket as _sock
+        payload = {
+            "tunnel_url": str(cfg.get("tunnel_url") or "").strip(),
+            "recavsr_tunnel_url": str(cfg.get("recavsr_tunnel_url") or "").strip(),
+            "api_key": str(cfg.get("api_key") or "").strip(),
+            "model_id": str(cfg.get("model_id") or "").strip(),
+            "model_folder": str(cfg.get("model_folder") or "").strip(),
+            "source_host": _sock.gethostname(),
+        }
+        sig = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        with _PEER_SYNC_LOCK:
+            global _LAST_PEER_PUSH_SIG
+            if not force and sig == _LAST_PEER_PUSH_SIG:
+                return
+            _LAST_PEER_PUSH_SIG = sig
+    except Exception:
+        return
+
+    def _worker():
+        try:
+            body = sig.encode("utf-8")
+            req = urllib.request.Request(
+                f"{peer_url}/api/sync_peer_endpoint",
+                data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "EasyColabPeerSync/1.0"},
+                method="POST",
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=5.0) as resp:
+                resp_txt = resp.read(256).decode("utf-8", errors="ignore")
+                print(f"[{time.strftime('%H:%M:%S')}] [peer-sync->Unraid] OK ({resp.status}): {resp_txt[:160]}", flush=True)
+        except Exception as e:
+            global _PEER_SYNC_LAN_BLOCKED_LOGGED
+            err_s = str(e)
+            if "Errno 65" in err_s or "No route to host" in err_s:
+                if not _PEER_SYNC_LAN_BLOCKED_LOGGED:
+                    _PEER_SYNC_LAN_BLOCKED_LOGGED = True
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] [peer-sync->Unraid] macOS 后台进程本地网络权限受限 ({err_s})，Unraid 将通过云端状态自动同步隧道与模型（如需毫秒级直推，可在系统设置→隐私与安全性→本地网络放行）。",
+                        flush=True,
+                    )
+            else:
+                print(f"[{time.strftime('%H:%M:%S')}] [peer-sync->Unraid] WARN: {type(e).__name__}: {e}", flush=True)
+                with _PEER_SYNC_LOCK:
+                    global _LAST_PEER_PUSH_SIG
+                    if _LAST_PEER_PUSH_SIG == sig:
+                        _LAST_PEER_PUSH_SIG = ""
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _get_recavsr_base_url() -> str:
     # 统一走本机永久固定代理网关 127.0.0.1:30000 -> 云端 30000 端口内部转发至 127.0.0.1:30002，彻底避免旧会话残留的 recavsr_tunnel_url 域名过期导致 Errno 8 DNS 报错
     return "http://127.0.0.1:30000"
@@ -1764,6 +1845,72 @@ res["llama_running"] = bool(llama_proc)
 m_k = re.search(r"--api-key\\s+(\\S+)", llama_proc)
 if m_k:
     res["api_key"] = m_k.group(1)
+try:
+    if os.path.isfile("/content/active_model.json"):
+        _am = json.loads(open("/content/active_model.json", encoding="utf-8").read())
+        if isinstance(_am, dict):
+            if _am.get("model_id"):
+                res["model_id"] = str(_am["model_id"]).strip()
+            if _am.get("model_folder"):
+                res["model_folder"] = str(_am["model_folder"]).strip()
+            if _am.get("api_key") and not res.get("api_key"):
+                res["api_key"] = str(_am["api_key"]).strip()
+except Exception:
+    pass
+if res["llama_running"] and (not res.get("model_folder") or not res.get("model_id")):
+    try:
+        import urllib.request as _ur
+        _hdrs = {}
+        if res.get("api_key"):
+            _hdrs["Authorization"] = "Bearer " + res["api_key"]
+        _req = _ur.Request("http://127.0.0.1:30000/v1/models", headers=_hdrs)
+        with _ur.urlopen(_req, timeout=2.0) as _resp:
+            _mj = json.loads(_resp.read().decode("utf-8", errors="ignore"))
+        _mlist = _mj.get("data") if isinstance(_mj, dict) else []
+        if isinstance(_mlist, list) and _mlist:
+            _mid = str((_mlist[0] or {}).get("id") or "").strip()
+            if _mid:
+                _low = _mid.lower()
+                if "glm-5.3" in _low:
+                    if "2.51" in _low:
+                        res.setdefault("model_folder", "GLM-5.3-Flash-2.51bpw")
+                        res.setdefault("model_id", "MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3")
+                    elif "3.05" in _low:
+                        res.setdefault("model_folder", "GLM-5.3-Flash-3.05bpw")
+                        res.setdefault("model_id", "MikeRoz/GLM-5.3-Flash-Uncensored-3.05bpw-h6-exl3")
+                    else:
+                        res.setdefault("model_folder", "GLM-5.3-Flash-4.05bpw")
+                        res.setdefault("model_id", "MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3")
+                elif "qwen3.8" in _low or "huihui" in _low:
+                    res.setdefault("model_folder", "Huihui-Qwen3.8-27B-abliterated-GGUF")
+                    res.setdefault("model_id", _mid)
+                else:
+                    res.setdefault("model_id", _mid)
+    except Exception:
+        pass
+if res["llama_running"] and not res.get("model_folder"):
+    _pl = llama_proc.lower()
+    if "build/maya" in _pl or "project-maya" in _pl:
+        _mfm = re.search(r"(GLM-5\\.3[^/\\s]+)", llama_proc, flags=re.I)
+        _mf = _mfm.group(1) if _mfm else "GLM-5.3-Flash-4.05bpw"
+        res["model_folder"] = _mf
+        res.setdefault("model_id", "MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3")
+    elif "minimax_image_server" in _pl:
+        res["model_folder"] = "MiniMax-H3-Image"
+        res.setdefault("model_id", "MiniMax-H3-Image")
+    elif "longcat_avatar_server" in _pl:
+        res["model_folder"] = "LongCat-Video-Avatar-1.6"
+        res.setdefault("model_id", "LongCat-Video-Avatar-1.6")
+    elif "minimax_server" in _pl:
+        res["model_folder"] = "MiniMax-H3-Ref2VA" if "ref2va" in _pl else "MiniMax-H3"
+        res.setdefault("model_id", res["model_folder"])
+    elif "llama-server" in _pl:
+        _am2 = re.search(r"--alias\\s+(\\S+)", llama_proc)
+        if _am2:
+            res.setdefault("model_id", _am2.group(1))
+        _fm2 = re.search(r"(?:local_models|models)/([^/\\s]+)/", llama_proc)
+        if _fm2:
+            res["model_folder"] = _fm2.group(1)
 cf_log = subprocess.getoutput("cat /content/cf_tunnel.log 2>/dev/null")
 m_u = re.search(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com", cf_log)
 if m_u:
@@ -1798,18 +1945,30 @@ print("PANEL_JSON_START:" + json.dumps(res, ensure_ascii=False) + ":PANEL_JSON_E
         m = re.search(r"PANEL_JSON_START:(\{.*\}):PANEL_JSON_END", full_text, flags=re.DOTALL)
         if m:
             data = json.loads(m.group(1))
-            # 如果远端有最新 tunnel_url 或推理活动时间戳，自动同步到本地 .colab_endpoint.json
+            # 如果远端有最新 tunnel_url / 模型 / 推理活动时间戳，自动同步到本地 .colab_endpoint.json
             cfg = _load_endpoint_cfg()
             changed = False
+            sync_notes = []
             if data.get("tunnel_url") and cfg.get("tunnel_url") != data["tunnel_url"]:
                 cfg["tunnel_url"] = data["tunnel_url"]
                 changed = True
+                sync_notes.append("tunnel_url")
             if data.get("recavsr_tunnel_url") and cfg.get("recavsr_tunnel_url") != data["recavsr_tunnel_url"]:
                 cfg["recavsr_tunnel_url"] = data["recavsr_tunnel_url"]
                 changed = True
+                sync_notes.append("recavsr_tunnel_url")
             if data.get("api_key") and cfg.get("api_key") != data["api_key"]:
                 cfg["api_key"] = data["api_key"]
                 changed = True
+                sync_notes.append("api_key")
+            if data.get("model_id") and cfg.get("model_id") != data["model_id"]:
+                cfg["model_id"] = data["model_id"]
+                changed = True
+                sync_notes.append(f"model_id={data['model_id']}")
+            if data.get("model_folder") and cfg.get("model_folder") != data["model_folder"]:
+                cfg["model_folder"] = data["model_folder"]
+                changed = True
+                sync_notes.append(f"model_folder={data['model_folder']}")
             if data.get("llama_log_mtime"):
                 prev_ts = float(cfg.get("last_activity_ts", 0.0) or 0.0)
                 if float(data["llama_log_mtime"]) > prev_ts:
@@ -1819,7 +1978,13 @@ print("PANEL_JSON_START:" + json.dumps(res, ensure_ascii=False) + ":PANEL_JSON_E
                 cfg["deploying"] = False
                 changed = True
             if changed:
-                ENDPOINT_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                target_ep = ENDPOINT_FILE.resolve() if ENDPOINT_FILE.is_symlink() else ENDPOINT_FILE
+                tmp_ep = target_ep.with_suffix(f".tmp.{os.getpid()}")
+                tmp_ep.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(tmp_ep, target_ep)
+                if sync_notes:
+                    print(f"[{time.strftime('%H:%M:%S')}] [cloud-sync] 已自动从云端同步配置: {', '.join(sync_notes)}", flush=True)
+                _push_endpoint_to_peer_async(cfg)
             return data
         raise RuntimeError(f"未解析到监控数据: {full_text[:200]}")
     finally:
@@ -3117,14 +3282,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div style="padding:10px 12px;border-radius:10px;background:#0f172a;border:1px solid rgba(168,85,247,0.38);">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-        <span style="font-size:12px;font-weight:800;color:#e9d5ff;">⚡ 外部客户端一键命令（运行 GLM-5.3-Flash 321B / Qwen3.8 时直接终端运行）</span>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" class="btn-outline" style="padding:3px 10px;font-size:11.5px;border-color:#a855f7;color:#e9d5ff;" onclick="copyClientSnippet('claude')">🤖 复制 Claude Code 启动命令</button>
-          <button type="button" class="btn-outline" style="padding:3px 10px;font-size:11.5px;border-color:#3b82f6;color:#93c5fd;" onclick="copyClientSnippet('openai')">⚙️ 复制 OpenAI / Codex 环境变量</button>
-          <a href="http://127.0.0.1:30000/" target="_blank" rel="noopener" class="btn-outline" style="padding:3px 10px;font-size:11.5px;text-decoration:none;border-color:#10b981;color:#6ee7b7;">🌐 Maya 监控台</a>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:12px;font-weight:800;color:#e9d5ff;">⚡ 外部客户端一键命令</span>
+          <span id="cliPeerSyncBadge" style="display:none;font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#6ee7b7;" title="Mac 开机/切换模型时自动同步隧道与模型名至 Unraid 局域网网关">🔗 已联动 Unraid 局域网</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <div style="display:inline-flex;gap:3px;padding:2px;border-radius:7px;background:#020617;border:1px solid #334155;">
+            <button type="button" id="btnCliOsUnix" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientOsMode('unix')">🍎 Mac/Linux</button>
+            <button type="button" id="btnCliOsPs" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientOsMode('ps')">🪟 PowerShell</button>
+            <button type="button" id="btnCliOsCmd" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientOsMode('cmd')">💻 CMD</button>
+          </div>
+          <div style="display:inline-flex;gap:3px;padding:2px;border-radius:7px;background:#020617;border:1px solid #334155;">
+            <button type="button" id="btnCliGwSelf" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientGwMode('self')">🏠 本机 :30000</button>
+            <button type="button" id="btnCliGwPeer" class="btn-outline" style="display:none;padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientGwMode('peer')">🏠 Unraid局域网 :30000</button>
+            <button type="button" id="btnCliGwTunnel" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientGwMode('tunnel')">🌐 公网隧道</button>
+          </div>
         </div>
       </div>
-      <pre id="claudeCodeSnippet" style="margin:0;padding:8px 10px;border-radius:7px;background:#020617;border:1px solid #334155;color:#cbd5e1;font-family:'SF Mono',Menlo,monospace;font-size:11.5px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;">ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="sk-colab-ed28e54eb298d0c1" ANTHROPIC_MODEL="glm-5.3-flash-uncensored-4.05bpw" claude</pre>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <button type="button" id="btnCliToolClaude" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('claude')">🤖 Claude Code</button>
+          <button type="button" id="btnCliToolCodex" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('codex')">⚡ Codex CLI</button>
+          <button type="button" id="btnCliToolDsh" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('dsh')">🧠 DeepSeek Harness</button>
+          <button type="button" id="btnCliToolOpenai" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('openai')">🔌 通用 OpenAI / CLI</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="btnCopyClientCmd" class="btn-outline" style="padding:3px 10px;font-size:11.5px;border-color:#a855f7;background:rgba(168,85,247,0.18);color:#f3e8ff;font-weight:700;" onclick="copyClientSnippet()">📋 一键复制</button>
+          <button type="button" id="btnCopyClientConfig" class="btn-outline" style="display:none;padding:3px 10px;font-size:11.5px;border-color:#38bdf8;color:#bae6fd;" onclick="copyClientConfigFile()">📄 复制配置文件</button>
+          <a id="lnkMayaConsole" href="http://127.0.0.1:30000/" target="_blank" rel="noopener" class="btn-outline" style="padding:3px 10px;font-size:11.5px;text-decoration:none;border-color:#10b981;color:#6ee7b7;">🌐 Maya 监控台</a>
+        </div>
+      </div>
+
+      <pre id="claudeCodeSnippet" onclick="copyClientSnippet()" title="点击直接复制命令" style="margin:0;padding:8px 10px;border-radius:7px;background:#020617;border:1px solid #334155;color:#cbd5e1;font-family:'SF Mono',Menlo,Consolas,monospace;font-size:11.5px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;cursor:pointer;">ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="sk-colab-ed28e54eb298d0c1" ANTHROPIC_MODEL="glm-5.3-flash-uncensored-4.05bpw" claude</pre>
+      <div id="clientSnippetHint" style="margin-top:6px;font-size:11px;line-height:1.45;color:#94a3b8;"></div>
     </div>
   </div>
 </div>
@@ -6841,11 +7032,58 @@ async function setBillingResetDay() {
   } catch (e) {}
 }
 
-function copyText(id) {
-  const txt = document.getElementById(id).innerText.trim();
+async function _copyTextRobust(txt) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) return true;
+  } catch (e) {}
+  return false;
+}
+
+function _notifyCopyFeedback(msg) {
+  if (typeof showGlobalCopyToast === 'function') {
+    showGlobalCopyToast(msg);
+  } else {
+    alert(msg);
+  }
+}
+
+async function copyText(id) {
+  const el = document.getElementById(id);
+  const txt = (el ? el.innerText : '').trim();
   if (!txt || txt === '--') return;
-  navigator.clipboard.writeText(txt);
-  alert('已复制: ' + txt);
+  const ok = await _copyTextRobust(txt);
+  _notifyCopyFeedback(ok ? ('✅ 已复制: ' + txt) : ('⚠️ 复制失败，请手动选中复制: ' + txt));
+}
+
+let _clientOsMode = /Windows/i.test((navigator && navigator.userAgent) || '') ? 'ps' : 'unix';
+let _clientGwMode = 'self';
+let _clientToolTab = 'claude';
+let _clientUserPinnedGw = false;
+
+function _isLoopbackPanelHost() {
+  const h = ((window.location && window.location.hostname) || '127.0.0.1').toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function _isClientMediaModel(raw) {
+  return /minimax|longcat|indextts|recavsr/i.test(String(raw || ''));
 }
 
 function getEffectiveClientModelName() {
@@ -6853,6 +7091,9 @@ function getEffectiveClientModelName() {
   if (/glm-5\.3/i.test(raw)) {
     if (raw.includes('2.51')) return 'glm-5.3-flash-uncensored-2.51bpw';
     if (raw.includes('3.05')) return 'glm-5.3-flash-uncensored-3.05bpw';
+    return 'glm-5.3-flash-uncensored-4.05bpw';
+  }
+  if (_isClientMediaModel(raw)) {
     return 'glm-5.3-flash-uncensored-4.05bpw';
   }
   return raw || 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF';
@@ -6863,28 +7104,284 @@ function getGatewayOrigin30000() {
   return `http://${h}:30000`;
 }
 
-function updateClientSnippets() {
-  const pre = document.getElementById('claudeCodeSnippet');
-  const gw = getGatewayOrigin30000();
-  const fEl = document.getElementById('fixedUrl');
-  const aEl = document.getElementById('anthropicUrl');
-  if (fEl) fEl.innerText = `${gw}/v1`;
-  if (aEl) aEl.innerText = gw;
-  if (!pre) return;
-  const key = ((document.getElementById('apiKey') || {}).innerText || 'sk-colab-ed28e54eb298d0c1').trim();
-  const mdl = getEffectiveClientModelName();
-  pre.innerText = `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`;
+function getSelectedClientGateway() {
+  const peer = (window._peerGatewayUrl30000 || '').trim().replace(/\/+$/, '');
+  const tunnel = (window._liveTunnelOrigin || '').trim().replace(/\/+$/, '');
+  if (_clientGwMode === 'peer' && peer) return peer;
+  if (_clientGwMode === 'tunnel') return tunnel || 'https://<请先开机获取公网隧道>';
+  return getGatewayOrigin30000();
 }
 
-function copyClientSnippet(kind) {
-  const gw = getGatewayOrigin30000();
+function setClientOsMode(mode) {
+  if (!['unix', 'ps', 'cmd'].includes(mode)) return;
+  _clientOsMode = mode;
+  const peer = (window._peerGatewayUrl30000 || '').trim();
+  if ((mode === 'ps' || mode === 'cmd') && _isLoopbackPanelHost() && peer && !_clientUserPinnedGw && _clientGwMode === 'self') {
+    _clientGwMode = 'peer';
+  } else if (mode === 'unix' && _isLoopbackPanelHost() && !_clientUserPinnedGw && _clientGwMode === 'peer') {
+    _clientGwMode = 'self';
+  }
+  updateClientSnippets();
+}
+
+function setClientGwMode(mode) {
+  if (!['self', 'peer', 'tunnel'].includes(mode)) return;
+  if (mode === 'peer' && !(window._peerGatewayUrl30000 || '').trim()) return;
+  _clientGwMode = mode;
+  _clientUserPinnedGw = true;
+  updateClientSnippets();
+}
+
+function setClientToolTab(tab) {
+  if (!['claude', 'codex', 'dsh', 'openai'].includes(tab)) return;
+  _clientToolTab = tab;
+  updateClientSnippets();
+}
+
+function buildClientCommandText(tool, osMode, gw, key, mdl) {
+  if (tool === 'claude') {
+    if (osMode === 'ps') {
+      return `$env:ANTHROPIC_BASE_URL="${gw}"; $env:ANTHROPIC_AUTH_TOKEN="${key}"; $env:ANTHROPIC_MODEL="${mdl}"; claude`;
+    }
+    if (osMode === 'cmd') {
+      return `set "ANTHROPIC_BASE_URL=${gw}" && set "ANTHROPIC_AUTH_TOKEN=${key}" && set "ANTHROPIC_MODEL=${mdl}" && claude`;
+    }
+    return `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`;
+  }
+  if (tool === 'codex') {
+    if (osMode === 'ps') {
+      return `$env:EASYCOLAB_API_KEY="${key}"; codex -m "${mdl}" -c "model_provider=easycolab" -c "model_providers.easycolab.name=EasyColab" -c "model_providers.easycolab.base_url=${gw}/v1" -c "model_providers.easycolab.env_key=EASYCOLAB_API_KEY" -c "model_providers.easycolab.wire_api=responses"`;
+    }
+    if (osMode === 'cmd') {
+      return `set "EASYCOLAB_API_KEY=${key}" && codex -m "${mdl}" -c model_provider=easycolab -c model_providers.easycolab.name=EasyColab -c model_providers.easycolab.base_url=${gw}/v1 -c model_providers.easycolab.env_key=EASYCOLAB_API_KEY -c model_providers.easycolab.wire_api=responses`;
+    }
+    return `EASYCOLAB_API_KEY="${key}" codex -m "${mdl}" -c "model_provider=easycolab" -c "model_providers.easycolab.name=EasyColab" -c "model_providers.easycolab.base_url=${gw}/v1" -c "model_providers.easycolab.env_key=EASYCOLAB_API_KEY" -c "model_providers.easycolab.wire_api=responses"`;
+  }
+  if (tool === 'dsh') {
+    if (osMode === 'ps') {
+      return `$env:EASYCOLAB_API_KEY="${key}"; $env:OPENAI_BASE_URL="${gw}/v1"; $env:OPENAI_API_KEY="${key}"; $env:DEEPSEEK_BASE_URL="${gw}/v1"; $env:DEEPSEEK_API_KEY="${key}"`;
+    }
+    if (osMode === 'cmd') {
+      return `set "EASYCOLAB_API_KEY=${key}" && set "OPENAI_BASE_URL=${gw}/v1" && set "OPENAI_API_KEY=${key}" && set "DEEPSEEK_BASE_URL=${gw}/v1" && set "DEEPSEEK_API_KEY=${key}"`;
+    }
+    return `export EASYCOLAB_API_KEY="${key}" OPENAI_BASE_URL="${gw}/v1" OPENAI_API_KEY="${key}" DEEPSEEK_BASE_URL="${gw}/v1" DEEPSEEK_API_KEY="${key}"`;
+  }
+  // openai 通用 CLI
+  if (osMode === 'ps') {
+    return `$env:OPENAI_BASE_URL="${gw}/v1"\n$env:OPENAI_API_KEY="${key}"\n$env:OPENAI_MODEL="${mdl}"`;
+  }
+  if (osMode === 'cmd') {
+    return `set "OPENAI_BASE_URL=${gw}/v1" && set "OPENAI_API_KEY=${key}" && set "OPENAI_MODEL=${mdl}"`;
+  }
+  return `export OPENAI_BASE_URL="${gw}/v1"\nexport OPENAI_API_KEY="${key}"\nexport OPENAI_MODEL="${mdl}"`;
+}
+
+function buildClientConfigText(tool, gw, key, mdl) {
+  if (tool === 'codex') {
+    return [
+      '# 粘贴到 ~/.codex/config.toml (Windows: %USERPROFILE%\\.codex\\config.toml)',
+      '# 一次配置永久有效，后续直接运行（切换模型仅改 -m）：',
+      '#   codex -c model_provider=easycolab -m glm-5.3-flash-uncensored-4.05bpw',
+      '#   codex -c model_provider=easycolab -m huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+      '',
+      '[model_providers.easycolab]',
+      'name = "EasyColab G4"',
+      `base_url = "${gw}/v1"`,
+      'wire_api = "responses"',
+      `http_headers = { "Authorization" = "Bearer ${key}" }`,
+    ].join('\n');
+  }
+  if (tool === 'dsh') {
+    const defModel = mdl || 'glm-5.3-flash-uncensored-4.05bpw';
+    return [
+      '# 粘贴到 ~/.dsh/profiles/desktop/cordis.patch.yml (Windows: %USERPROFILE%\\.dsh\\profiles\\desktop\\cordis.patch.yml)',
+      '# 固定走局域网 :30000 网关，GLM-5.3-Flash 与 Qwen3.8-27B 一次配齐永久免改：',
+      '- id: llm-pi-ai',
+      '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '  config:',
+      '    providers:',
+      '      easycolab:',
+      '        displayName: EasyColab G4',
+      '        apiKeyEnv: EASYCOLAB_API_KEY',
+      '        api: openai-completions',
+      `        baseURL: ${gw}/v1`,
+      '        models:',
+      '          - id: glm-5.3-flash-uncensored-4.05bpw',
+      '            name: GLM-5.3-Flash (321B)',
+      '            contextWindow: 131072',
+      '            maxTokens: 32768',
+      '            input:',
+      '              - text',
+      '              - image',
+      '            reasoningEfforts:',
+      '              minimal: none',
+      '              low: low',
+      '              medium: medium',
+      '              high: high',
+      '          - id: huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+      '            name: Qwen3.8-27B (无审查)',
+      '- id: agent-default-model',
+      '  name: "@deepseek-ai/dsh-agent-default-model"',
+      '  config:',
+      '    provider: easycolab',
+      `    model: ${defModel}`,
+      '    reasoningEffort: high',
+    ].join('\n');
+  }
+  return '';
+}
+
+function _styleCliPill(id, active, accentBg, accentBorder, accentColor) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (active) {
+    el.style.background = accentBg;
+    el.style.borderColor = accentBorder;
+    el.style.color = accentColor;
+    el.style.fontWeight = '700';
+  } else {
+    el.style.background = 'transparent';
+    el.style.borderColor = 'transparent';
+    el.style.color = '#94a3b8';
+    el.style.fontWeight = '500';
+  }
+}
+
+function updateClientSnippets() {
+  const pre = document.getElementById('claudeCodeSnippet');
+  const localGw = getGatewayOrigin30000();
+  const fEl = document.getElementById('fixedUrl');
+  const aEl = document.getElementById('anthropicUrl');
+  if (fEl) fEl.innerText = `${localGw}/v1`;
+  if (aEl) aEl.innerText = localGw;
+
+  const peer = (window._peerGatewayUrl30000 || '').trim().replace(/\/+$/, '');
+  const peerBtn = document.getElementById('btnCliGwPeer');
+  const peerBadge = document.getElementById('cliPeerSyncBadge');
+  const selfBtn = document.getElementById('btnCliGwSelf');
+  if (selfBtn) {
+    selfBtn.innerText = _isLoopbackPanelHost() ? '🏠 本机 :30000' : '🏠 当前局域网 :30000';
+    selfBtn.title = localGw;
+  }
+  if (peerBtn) {
+    peerBtn.style.display = peer ? 'inline-block' : 'none';
+    if (peer) peerBtn.title = `${peer}（Mac 开机/切换模型自动同步）`;
+  }
+  if (peerBadge) {
+    peerBadge.style.display = peer ? 'inline-block' : 'none';
+  }
+  if (_clientGwMode === 'peer' && !peer) {
+    _clientGwMode = 'self';
+  } else if ((_clientOsMode === 'ps' || _clientOsMode === 'cmd') && _isLoopbackPanelHost() && peer && !_clientUserPinnedGw && _clientGwMode === 'self') {
+    _clientGwMode = 'peer';
+  }
+
+  _styleCliPill('btnCliOsUnix', _clientOsMode === 'unix', 'rgba(148,163,184,0.2)', '#64748b', '#f8fafc');
+  _styleCliPill('btnCliOsPs', _clientOsMode === 'ps', 'rgba(59,130,246,0.24)', '#3b82f6', '#dbeafe');
+  _styleCliPill('btnCliOsCmd', _clientOsMode === 'cmd', 'rgba(245,158,11,0.22)', '#f59e0b', '#fef3c7');
+
+  _styleCliPill('btnCliGwSelf', _clientGwMode === 'self', 'rgba(16,185,129,0.2)', '#10b981', '#a7f3d0');
+  _styleCliPill('btnCliGwPeer', _clientGwMode === 'peer', 'rgba(16,185,129,0.24)', '#34d399', '#d1fae5');
+  _styleCliPill('btnCliGwTunnel', _clientGwMode === 'tunnel', 'rgba(168,85,247,0.22)', '#a855f7', '#f3e8ff');
+
+  const toolStyles = {
+    claude: ['btnCliToolClaude', 'rgba(168,85,247,0.22)', '#a855f7', '#f3e8ff'],
+    codex: ['btnCliToolCodex', 'rgba(56,189,248,0.22)', '#38bdf8', '#e0f2fe'],
+    dsh: ['btnCliToolDsh', 'rgba(59,130,246,0.24)', '#60a5fa', '#dbeafe'],
+    openai: ['btnCliToolOpenai', 'rgba(16,185,129,0.2)', '#10b981', '#d1fae5'],
+  };
+  Object.keys(toolStyles).forEach(k => {
+    const [id, bg, bd, fg] = toolStyles[k];
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (_clientToolTab === k) {
+      el.style.background = bg;
+      el.style.borderColor = bd;
+      el.style.color = fg;
+      el.style.fontWeight = '700';
+    } else {
+      el.style.background = 'rgba(15,23,42,0.7)';
+      el.style.borderColor = '#334155';
+      el.style.color = '#94a3b8';
+      el.style.fontWeight = '500';
+    }
+  });
+
+  const cfgBtn = document.getElementById('btnCopyClientConfig');
+  if (cfgBtn) {
+    if (_clientToolTab === 'codex') {
+      cfgBtn.style.display = 'inline-block';
+      cfgBtn.innerText = '📄 复制 config.toml';
+    } else if (_clientToolTab === 'dsh') {
+      cfgBtn.style.display = 'inline-block';
+      cfgBtn.innerText = '📄 复制 cordis.patch.yml';
+    } else {
+      cfgBtn.style.display = 'none';
+    }
+  }
+
+  const gw = getSelectedClientGateway();
+  const mayaLink = document.getElementById('lnkMayaConsole');
+  if (mayaLink) {
+    const safeGw = gw.startsWith('http') && !gw.includes('<') ? gw : localGw;
+    mayaLink.href = `${safeGw}/`;
+  }
+  if (!pre) return;
+
+  const key = ((document.getElementById('apiKey') || {}).innerText || 'sk-colab-ed28e54eb298d0c1').trim();
+  const rawModel = ((document.getElementById('modelId') || {}).innerText || '').trim();
+  const mdl = getEffectiveClientModelName();
+  pre.innerText = buildClientCommandText(_clientToolTab, _clientOsMode, gw, key, mdl);
+
+  const hintEl = document.getElementById('clientSnippetHint');
+  if (hintEl) {
+    const notes = [];
+    if (_isClientMediaModel(rawModel)) {
+      notes.push(`⚠️ 当前云端加载的是媒体模型（${rawModel}），运行文本编程 CLI 前请先切换到 GLM-5.3-Flash 或 Qwen3.8-27B`);
+    }
+    if (_clientGwMode === 'tunnel' && !window._liveTunnelOrigin) {
+      notes.push('⚠️ 当前未检测到运行中的公网隧道，请先开机或改选固定 :30000 网关');
+    } else if (_clientGwMode === 'self' && _isLoopbackPanelHost() && (_clientOsMode === 'ps' || _clientOsMode === 'cmd')) {
+      notes.push('💡 提示：在局域网 Windows 电脑上请使用 Unraid 局域网 :30000 或在 Windows 浏览器直接打开 Unraid 面板复制');
+    } else if (_clientToolTab === 'claude') {
+      notes.push('💡 Claude Code 直连 Anthropic /v1/messages（GLM-5.3-Flash 与 Qwen3.8-27B 均原生支持）；PowerShell 粘贴整行回车即启');
+    } else if (_clientToolTab === 'codex') {
+      notes.push('💡 Codex CLI 走 Responses API（wire_api="responses"），不覆盖原 OpenAI Key；也可点「复制 config.toml」一次永久写入');
+    } else if (_clientToolTab === 'dsh') {
+      notes.push('💡 DeepSeek Harness：点「复制 cordis.patch.yml」一次配齐 GLM-5.3 + Qwen3.8 走固定 :30000 网关，开机自动同步永不改地址');
+    } else {
+      notes.push('💡 兼容 OpenCode / Aider / Continue / Cline / Python SDK / curl；固定 :30000 网关自动跟随最新 Colab 隧道');
+    }
+    hintEl.innerText = notes.join(' ｜ ');
+    hintEl.style.color = (_isClientMediaModel(rawModel) || (_clientGwMode === 'tunnel' && !window._liveTunnelOrigin)) ? '#fbbf24' : '#94a3b8';
+  }
+}
+
+async function copyClientSnippet(kind) {
+  const tool = kind || _clientToolTab;
+  const gw = getSelectedClientGateway();
   const key = ((document.getElementById('apiKey') || {}).innerText || 'sk-colab-ed28e54eb298d0c1').trim();
   const mdl = getEffectiveClientModelName();
-  const txt = kind === 'claude'
-    ? `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`
-    : `export OPENAI_BASE_URL="${gw}/v1"\nexport OPENAI_API_KEY="${key}"\nexport OPENAI_MODEL="${mdl}"`;
-  navigator.clipboard.writeText(txt);
-  alert((kind === 'claude' ? '已复制 Claude Code 启动命令：\n' : '已复制 OpenAI / Codex 环境变量：\n') + txt);
+  const txt = buildClientCommandText(tool, _clientOsMode, gw, key, mdl);
+  const ok = await _copyTextRobust(txt);
+  const labels = { claude: 'Claude Code', codex: 'Codex CLI', dsh: 'DeepSeek Harness', openai: '通用 OpenAI / CLI' };
+  const osLabels = { unix: 'Mac/Linux', ps: 'Win PowerShell', cmd: 'Win CMD' };
+  _notifyCopyFeedback(
+    ok
+      ? `✅ 已复制 ${labels[tool] || tool} 命令（${osLabels[_clientOsMode] || _clientOsMode} · ${gw}）`
+      : '⚠️ 复制失败，请手动选中命令框复制'
+  );
+}
+
+async function copyClientConfigFile() {
+  const gw = getSelectedClientGateway();
+  const key = ((document.getElementById('apiKey') || {}).innerText || 'sk-colab-ed28e54eb298d0c1').trim();
+  const mdl = getEffectiveClientModelName();
+  const txt = buildClientConfigText(_clientToolTab, gw, key, mdl);
+  if (!txt) return;
+  const ok = await _copyTextRobust(txt);
+  const name = _clientToolTab === 'codex' ? 'Codex config.toml' : 'DeepSeek Harness cordis.patch.yml';
+  _notifyCopyFeedback(ok ? `✅ 已复制 ${name} 配置片段（网关: ${gw}/v1）` : '⚠️ 复制失败，请重试');
 }
 
 const savedDriveFolders = new Set(['Huihui-Qwen3.8-27B-abliterated-GGUF', 'MiniMax-H3', 'ReCaVSR']);
@@ -7521,6 +8018,8 @@ async function refreshStatus(force = false) {
     document.getElementById('apiKey').innerText = d.endpoint_cfg.api_key || 'sk-colab-ed28e54eb298d0c1';
     document.getElementById('modelId').innerText = d.endpoint_cfg.model_id || 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF';
     document.getElementById('tunnelUrl').innerText = d.endpoint_cfg.tunnel_url ? (d.endpoint_cfg.tunnel_url + '/v1') : '--';
+    window._peerGatewayUrl30000 = (d.peer_gateway_url || '').trim().replace(/\/+$/, '');
+    window._liveTunnelOrigin = (d.endpoint_cfg && d.endpoint_cfg.tunnel_url) ? String(d.endpoint_cfg.tunnel_url).trim().replace(/\/+$/, '') : '';
     updateClientSnippets();
     if (!window._autoModeInit && d.endpoint_cfg && d.endpoint_cfg.model_folder) {
       window._autoModeInit = true;
@@ -21483,9 +21982,12 @@ class PanelRequestHandler(BaseHTTPRequestHandler):
                 cu_balance=(cu_info or {}).get("paid_balance"),
                 eligible_gpus=(cu_info or {}).get("eligible_gpus"),
             )
+            if cfg.get("tunnel_url") and _get_peer_panel_url():
+                _push_endpoint_to_peer_async(cfg)
             self._send_json({
                 "sessions": sessions,
                 "endpoint_cfg": cfg,
+                "peer_gateway_url": _get_peer_gateway_url(),
                 "cu_info": cu_info,
                 "account_info": acc_info,
                 "idle_seconds": idle_sec,
@@ -22875,6 +23377,37 @@ p.wait()
             self._send_json({"ok": ok, "message": msg})
             return
 
+        if self.path == "/api/sync_peer_endpoint":
+            # 接收局域网对端节点（如 Mac 开机后）自动推送的最新隧道与模型配置，绝不覆盖本机 owner_host/owned_session_name
+            cfg = _load_endpoint_cfg()
+            changed_fields = []
+            for fk in ("tunnel_url", "recavsr_tunnel_url", "api_key", "model_id", "model_folder"):
+                if fk in payload and isinstance(payload.get(fk), str):
+                    new_v = payload[fk].strip()
+                    if fk == "api_key" and not new_v:
+                        continue
+                    if fk in ("model_id", "model_folder") and not new_v:
+                        continue
+                    if cfg.get(fk) != new_v:
+                        cfg[fk] = new_v
+                        changed_fields.append(fk)
+            if changed_fields:
+                cfg["last_activity_ts"] = time.time()
+                # 保留 Docker 符号链接 (/app/.colab_endpoint.json -> /data/config/.colab_endpoint.json)，避免 os.replace 覆盖软链本体
+                target_ep = ENDPOINT_FILE.resolve() if ENDPOINT_FILE.is_symlink() else ENDPOINT_FILE
+                tmp_ep = target_ep.with_suffix(f".tmp.{os.getpid()}")
+                tmp_ep.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(tmp_ep, target_ep)
+                if any(k in changed_fields for k in ("tunnel_url", "model_id", "model_folder")):
+                    _LAST_METRICS_CACHE["timestamp"] = 0.0
+                src_h = str(payload.get("source_host") or "peer").strip()
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] [peer-sync] 已同步来自 {src_h} 的隧道/模型配置: {', '.join(changed_fields)}",
+                    flush=True,
+                )
+            self._send_json({"ok": True, "changed": changed_fields, "tunnel_url": cfg.get("tunnel_url", ""), "model_folder": cfg.get("model_folder", "")})
+            return
+
         if self.path == "/api/stop":
             stop_reason = str(payload.get("reason") or "manual_stop").strip()
             print(f"[{time.strftime('%H:%M:%S')}] [panel] POST /api/stop triggered (reason={stop_reason})", flush=True)
@@ -22911,6 +23444,7 @@ p.wait()
             cfg["recavsr_tunnel_url"] = ""
             cfg["deploying"] = False
             ENDPOINT_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _push_endpoint_to_peer_async(cfg, force=True)
             _LAST_METRICS_CACHE["data"] = None
             _LAST_METRICS_CACHE["timestamp"] = 0.0
             _LAST_SESSIONS_CACHE["data"] = []
@@ -27378,6 +27912,13 @@ def main():
     # 确保 127.0.0.1:30000 (或 Docker 内 0.0.0.0:30000) 本地固定转发网关已启动
     from deploy_colab_model import ensure_local_proxy_running
     ensure_local_proxy_running(30000)
+    if _get_peer_panel_url():
+        try:
+            _cfg_boot = _load_endpoint_cfg()
+            if _cfg_boot.get("tunnel_url"):
+                _push_endpoint_to_peer_async(_cfg_boot, force=True)
+        except Exception:
+            pass
     if TG_CONFIG_FILE.is_file():
         try:
             if json.loads(TG_CONFIG_FILE.read_text(encoding="utf-8")).get("enabled"):

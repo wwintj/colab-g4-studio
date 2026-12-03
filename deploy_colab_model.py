@@ -9665,6 +9665,23 @@ def _start_cloudflare_tunnel_and_print_summary(t_start: float, drive_model_dir: 
             break
         time.sleep(1)
 
+    try:
+        with open("/content/active_model.json", "w", encoding="utf-8") as _amf:
+            json.dump(
+                {
+                    "model_id": HF_REPO or MODEL_FOLDER,
+                    "model_folder": MODEL_FOLDER,
+                    "api_key": API_KEY,
+                    "tunnel_url": tunnel_url or "",
+                    "recavsr_tunnel_url": recavsr_url or "",
+                    "updated_at": time.time(),
+                },
+                _amf,
+                ensure_ascii=False,
+            )
+    except Exception:
+        pass
+
     total_dt = time.time() - t_start
     combo_line = f"{tunnel_url} | {recavsr_url}" if recavsr_url else str(tunnel_url)
     print("\n" + "=" * 72)
@@ -10057,13 +10074,52 @@ def load_local_endpoint_config() -> Dict[str, Any]:
     return default_cfg
 
 
+_LAST_PEER_SYNC_SIG = ""
+
+
+def _sync_endpoint_to_peer_panel(cur: Dict[str, Any]):
+    global _LAST_PEER_SYNC_SIG
+    peer_url = (os.environ.get("EASYCOLAB_PEER_PANEL_URL") or "").strip().rstrip("/")
+    if not peer_url:
+        return
+    try:
+        import socket as _sock
+        payload = {
+            "tunnel_url": str(cur.get("tunnel_url") or "").strip(),
+            "recavsr_tunnel_url": str(cur.get("recavsr_tunnel_url") or "").strip(),
+            "api_key": str(cur.get("api_key") or "").strip(),
+            "model_id": str(cur.get("model_id") or "").strip(),
+            "model_folder": str(cur.get("model_folder") or "").strip(),
+            "source_host": _sock.gethostname(),
+        }
+        sig = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        if sig == _LAST_PEER_SYNC_SIG:
+            return
+        body = sig.encode("utf-8")
+        req = urllib.request.Request(
+            f"{peer_url}/api/sync_peer_endpoint",
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": "EasyColabPeerSync/1.0"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2.5) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                _LAST_PEER_SYNC_SIG = sig
+    except Exception:
+        pass
+
+
 def save_local_endpoint_config(cfg: Dict[str, Any]):
     try:
         cur = load_local_endpoint_config()
         cur.update(cfg)
-        tmp_f = LOCAL_ENDPOINT_FILE.with_suffix(f".tmp.{os.getpid()}")
+        target_f = LOCAL_ENDPOINT_FILE.resolve() if LOCAL_ENDPOINT_FILE.is_symlink() else LOCAL_ENDPOINT_FILE
+        tmp_f = target_f.with_suffix(f".tmp.{os.getpid()}")
         tmp_f.write_text(json.dumps(cur, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp_f, LOCAL_ENDPOINT_FILE)
+        os.replace(tmp_f, target_f)
+        if any(k in cfg for k in ("tunnel_url", "recavsr_tunnel_url", "model_id", "model_folder", "api_key")):
+            _sync_endpoint_to_peer_panel(cur)
     except Exception:
         pass
 
