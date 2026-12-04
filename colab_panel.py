@@ -3238,7 +3238,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <!-- OpenAI 兼容 API 接入参数弹窗 (点击顶部「🔗 API」按钮弹出) -->
 <div id="apiConfigModal" onclick="if(event.target===this)this.style.display='none'" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(2,6,23,0.76);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:20px;">
-  <div style="width:100%;max-width:760px;background:#1e293b;border:1px solid rgba(168,85,247,0.5);border-radius:16px;padding:18px 22px;box-shadow:0 24px 60px rgba(0,0,0,0.75);">
+  <div style="width:100%;max-width:800px;max-height:90vh;overflow-y:auto;background:#1e293b;border:1px solid rgba(168,85,247,0.5);border-radius:16px;padding:18px 22px;box-shadow:0 24px 60px rgba(0,0,0,0.75);">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);flex-wrap:nowrap;">
       <div style="display:flex;align-items:center;gap:8px;min-width:0;">
         <span style="font-size:15.5px;font-weight:800;color:#f8fafc;white-space:nowrap;">🔗 OpenAI &amp; Claude Code (Anthropic) API 接入</span>
@@ -3280,42 +3280,56 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="btn-outline" style="padding:4px 12px;font-size:12px;white-space:nowrap;" onclick="copyText('modelId')">复制</button>
     </div>
 
-    <div style="padding:10px 12px;border-radius:10px;background:#0f172a;border:1px solid rgba(168,85,247,0.38);">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span style="font-size:12px;font-weight:800;color:#e9d5ff;">⚡ 外部客户端一键命令</span>
-          <span id="cliPeerSyncBadge" style="display:none;font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#6ee7b7;" title="Mac 开机/切换模型时自动同步隧道与模型名至 Unraid 局域网网关">🔗 已联动 Unraid 局域网</span>
+    <div style="padding:12px 14px;border-radius:10px;background:#0f172a;border:1px solid rgba(168,85,247,0.38);">
+      <!-- Row 1: 标题 + 同步状态 + 右侧 Maya 监控台 -->
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+          <span style="font-size:12.5px;font-weight:800;color:#e9d5ff;white-space:nowrap;">⚡ 外部客户端一键命令</span>
+          <span id="cliPeerSyncBadge" style="display:none;font-size:10.5px;font-weight:700;padding:1px 8px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#6ee7b7;white-space:nowrap;" title="Mac 开机/切换模型时自动同步隧道与模型名至 Unraid 局域网网关">🔗 已联动 Unraid 局域网</span>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <div style="display:inline-flex;gap:3px;padding:2px;border-radius:7px;background:#020617;border:1px solid #334155;">
-            <button type="button" id="btnCliOsUnix" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientOsMode('unix')">🍎 Mac/Linux</button>
-            <button type="button" id="btnCliOsPs" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientOsMode('ps')">🪟 PowerShell</button>
-            <button type="button" id="btnCliOsCmd" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientOsMode('cmd')">💻 CMD</button>
+        <a id="lnkMayaConsole" href="http://127.0.0.1:30000/" target="_blank" rel="noopener" class="btn-outline" style="padding:3px 10px;font-size:11.5px;border-radius:7px;text-decoration:none;border-color:rgba(16,185,129,0.55);background:rgba(16,185,129,0.1);color:#6ee7b7;white-space:nowrap;flex-shrink:0;">🌐 Maya 监控台</a>
+      </div>
+
+      <!-- Row 2: 4 等宽客户端选项卡（满宽固定高度，切换零抖动） -->
+      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:9px;">
+        <button type="button" id="btnCliToolClaude" class="btn-outline" style="width:100%;height:32px;box-sizing:border-box;justify-content:center;padding:0 6px;border-radius:8px;font-size:11.5px;font-weight:600;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientToolTab('claude')">🤖 Claude Code</button>
+        <button type="button" id="btnCliToolCodex" class="btn-outline" style="width:100%;height:32px;box-sizing:border-box;justify-content:center;padding:0 6px;border-radius:8px;font-size:11.5px;font-weight:600;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientToolTab('codex')">⚡ Codex CLI</button>
+        <button type="button" id="btnCliToolDsh" class="btn-outline" style="width:100%;height:32px;box-sizing:border-box;justify-content:center;padding:0 6px;border-radius:8px;font-size:11.5px;font-weight:600;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientToolTab('dsh')">🧠 DeepSeek Harness</button>
+        <button type="button" id="btnCliToolOpenai" class="btn-outline" style="width:100%;height:32px;box-sizing:border-box;justify-content:center;padding:0 6px;border-radius:8px;font-size:11.5px;font-weight:600;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientToolTab('openai')">🔌 通用 OpenAI</button>
+      </div>
+
+      <!-- Row 3: 终端（左）与网关（右）单行锁宽锁高，切换任意项零位移 -->
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;height:30px;margin-bottom:9px;flex-wrap:nowrap;">
+        <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">
+          <span style="font-size:11px;font-weight:700;color:#64748b;white-space:nowrap;">终端</span>
+          <div style="display:inline-flex;align-items:center;gap:2px;padding:2px;height:28px;box-sizing:border-box;border-radius:7px;background:#020617;border:1px solid #334155;">
+            <button type="button" id="btnCliOsUnix" class="btn-outline" style="min-width:94px;height:22px;box-sizing:border-box;padding:0 8px;font-size:11px;font-weight:600;border-radius:5px;border-color:transparent;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientOsMode('unix')">🍎 Mac/Linux</button>
+            <button type="button" id="btnCliOsPs" class="btn-outline" style="min-width:96px;height:22px;box-sizing:border-box;padding:0 8px;font-size:11px;font-weight:600;border-radius:5px;border-color:transparent;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientOsMode('ps')">🪟 PowerShell</button>
+            <button type="button" id="btnCliOsCmd" class="btn-outline" style="min-width:64px;height:22px;box-sizing:border-box;padding:0 8px;font-size:11px;font-weight:600;border-radius:5px;border-color:transparent;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientOsMode('cmd')">💻 CMD</button>
           </div>
-          <div style="display:inline-flex;gap:3px;padding:2px;border-radius:7px;background:#020617;border:1px solid #334155;">
-            <button type="button" id="btnCliGwSelf" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientGwMode('self')">🏠 本机 :30000</button>
-            <button type="button" id="btnCliGwPeer" class="btn-outline" style="display:none;padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientGwMode('peer')">🏠 Unraid局域网 :30000</button>
-            <button type="button" id="btnCliGwTunnel" class="btn-outline" style="padding:2px 8px;font-size:11px;border-radius:5px;border-color:transparent;" onclick="setClientGwMode('tunnel')">🌐 公网隧道</button>
+        </div>
+        <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">
+          <span style="font-size:11px;font-weight:700;color:#64748b;white-space:nowrap;">网关</span>
+          <div style="display:inline-flex;align-items:center;gap:2px;padding:2px;height:28px;box-sizing:border-box;border-radius:7px;background:#020617;border:1px solid #334155;">
+            <button type="button" id="btnCliGwSelf" class="btn-outline" style="min-width:68px;height:22px;box-sizing:border-box;padding:0 8px;font-size:11px;font-weight:600;border-radius:5px;border-color:transparent;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientGwMode('self')">🏠 本机</button>
+            <button type="button" id="btnCliGwPeer" class="btn-outline" style="display:none;min-width:78px;height:22px;box-sizing:border-box;padding:0 8px;font-size:11px;font-weight:600;border-radius:5px;border-color:transparent;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientGwMode('peer')">🏠 Unraid</button>
+            <button type="button" id="btnCliGwTunnel" class="btn-outline" style="min-width:66px;height:22px;box-sizing:border-box;padding:0 8px;font-size:11px;font-weight:600;border-radius:5px;border-color:transparent;white-space:nowrap;transition:background 0.15s,border-color 0.15s,color 0.15s;" onclick="setClientGwMode('tunnel')">🌐 隧道</button>
           </div>
         </div>
       </div>
 
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
-        <div style="display:flex;gap:5px;flex-wrap:wrap;">
-          <button type="button" id="btnCliToolClaude" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('claude')">🤖 Claude Code</button>
-          <button type="button" id="btnCliToolCodex" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('codex')">⚡ Codex CLI</button>
-          <button type="button" id="btnCliToolDsh" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('dsh')">🧠 DeepSeek Harness</button>
-          <button type="button" id="btnCliToolOpenai" class="btn-outline" style="padding:3px 9px;font-size:11.5px;" onclick="setClientToolTab('openai')">🔌 通用 OpenAI / CLI</button>
+      <!-- Row 4: 一体化终端代码框（顶栏与正文均固定高度） -->
+      <div style="border-radius:8px;background:#020617;border:1px solid #334155;overflow:hidden;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;height:36px;box-sizing:border-box;padding:0 10px;background:#0b1220;border-bottom:1px solid #1e293b;">
+          <span id="cliCodeMeta" style="font-family:'SF Mono',Menlo,Consolas,monospace;font-size:11px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;">Mac/Linux · http://127.0.0.1:30000</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button type="button" id="btnCopyClientConfig" class="btn-outline" style="display:none;height:24px;box-sizing:border-box;padding:0 9px;font-size:11px;font-weight:600;border-radius:6px;border-color:rgba(56,189,248,0.55);background:rgba(56,189,248,0.12);color:#bae6fd;white-space:nowrap;" onclick="copyClientConfigFile()">📄 config.toml</button>
+            <button type="button" id="btnCopyClientCmd" class="btn-outline" style="height:24px;box-sizing:border-box;padding:0 10px;font-size:11px;font-weight:600;border-radius:6px;border-color:#a855f7;background:rgba(168,85,247,0.22);color:#f3e8ff;white-space:nowrap;" onclick="copyClientSnippet()">📋 复制命令</button>
+          </div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" id="btnCopyClientCmd" class="btn-outline" style="padding:3px 10px;font-size:11.5px;border-color:#a855f7;background:rgba(168,85,247,0.18);color:#f3e8ff;font-weight:700;" onclick="copyClientSnippet()">📋 一键复制</button>
-          <button type="button" id="btnCopyClientConfig" class="btn-outline" style="display:none;padding:3px 10px;font-size:11.5px;border-color:#38bdf8;color:#bae6fd;" onclick="copyClientConfigFile()">📄 复制配置文件</button>
-          <a id="lnkMayaConsole" href="http://127.0.0.1:30000/" target="_blank" rel="noopener" class="btn-outline" style="padding:3px 10px;font-size:11.5px;text-decoration:none;border-color:#10b981;color:#6ee7b7;">🌐 Maya 监控台</a>
-        </div>
+        <pre id="claudeCodeSnippet" onclick="copyClientSnippet()" title="点击直接复制命令" style="margin:0;padding:10px 12px;height:112px;box-sizing:border-box;background:transparent;border:none;color:#cbd5e1;font-family:'SF Mono',Menlo,Consolas,monospace;font-size:11.5px;line-height:1.6;overflow-y:auto;overflow-x:hidden;white-space:pre-wrap;word-break:break-all;cursor:pointer;">ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="sk-colab-ed28e54eb298d0c1" ANTHROPIC_MODEL="glm-5.3-flash-uncensored-4.05bpw" claude</pre>
       </div>
-
-      <pre id="claudeCodeSnippet" onclick="copyClientSnippet()" title="点击直接复制命令" style="margin:0;padding:8px 10px;border-radius:7px;background:#020617;border:1px solid #334155;color:#cbd5e1;font-family:'SF Mono',Menlo,Consolas,monospace;font-size:11.5px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;word-break:break-all;cursor:pointer;">ANTHROPIC_BASE_URL="http://127.0.0.1:30000" ANTHROPIC_AUTH_TOKEN="sk-colab-ed28e54eb298d0c1" ANTHROPIC_MODEL="glm-5.3-flash-uncensored-4.05bpw" claude</pre>
-      <div id="clientSnippetHint" style="margin-top:6px;font-size:11px;line-height:1.45;color:#94a3b8;"></div>
+      <div id="clientSnippetHint" style="margin-top:7px;height:34px;box-sizing:border-box;overflow:hidden;font-size:11px;line-height:1.5;color:#94a3b8;"></div>
     </div>
   </div>
 </div>
@@ -7138,24 +7152,41 @@ function setClientToolTab(tab) {
   updateClientSnippets();
 }
 
+function _buildNoProxyForGw(gw) {
+  try {
+    const u = new URL(gw);
+    if (u.protocol === 'http:' && u.hostname) {
+      return Array.from(new Set([u.hostname, '127.0.0.1', 'localhost'])).join(',');
+    }
+  } catch (e) {}
+  return '';
+}
+
 function buildClientCommandText(tool, osMode, gw, key, mdl) {
+  const noProxy = _buildNoProxyForGw(gw);
   if (tool === 'claude') {
     if (osMode === 'ps') {
-      return `$env:ANTHROPIC_BASE_URL="${gw}"; $env:ANTHROPIC_AUTH_TOKEN="${key}"; $env:ANTHROPIC_MODEL="${mdl}"; claude`;
+      const npPart = noProxy ? ` $env:NO_PROXY="${noProxy}";` : '';
+      return `$env:ANTHROPIC_BASE_URL="${gw}"; $env:ANTHROPIC_AUTH_TOKEN="${key}"; $env:ANTHROPIC_API_KEY=""; $env:ANTHROPIC_MODEL="${mdl}";${npPart} $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"; claude --setting-sources local`;
     }
     if (osMode === 'cmd') {
-      return `set "ANTHROPIC_BASE_URL=${gw}" && set "ANTHROPIC_AUTH_TOKEN=${key}" && set "ANTHROPIC_MODEL=${mdl}" && claude`;
+      const npPart = noProxy ? ` && set "NO_PROXY=${noProxy}"` : '';
+      return `set "ANTHROPIC_BASE_URL=${gw}" && set "ANTHROPIC_AUTH_TOKEN=${key}" && set "ANTHROPIC_API_KEY=" && set "ANTHROPIC_MODEL=${mdl}"${npPart} && set "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" && claude --setting-sources local`;
     }
-    return `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_MODEL="${mdl}" claude`;
+    const npPart = noProxy ? ` NO_PROXY="${noProxy}"` : '';
+    return `ANTHROPIC_BASE_URL="${gw}" ANTHROPIC_AUTH_TOKEN="${key}" ANTHROPIC_API_KEY="" ANTHROPIC_MODEL="${mdl}"${npPart} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude --setting-sources local`;
   }
   if (tool === 'codex') {
     if (osMode === 'ps') {
-      return `$env:EASYCOLAB_API_KEY="${key}"; codex -m "${mdl}" -c "model_provider=easycolab" -c "model_providers.easycolab.name=EasyColab" -c "model_providers.easycolab.base_url=${gw}/v1" -c "model_providers.easycolab.env_key=EASYCOLAB_API_KEY" -c "model_providers.easycolab.wire_api=responses"`;
+      const npPart = noProxy ? ` $env:NO_PROXY="${noProxy}";` : '';
+      return `$env:EASYCOLAB_API_KEY="${key}";${npPart} codex -m "${mdl}" -c "model_provider=easycolab" -c "model_providers.easycolab.name=EasyColab" -c "model_providers.easycolab.base_url=${gw}/v1" -c "model_providers.easycolab.env_key=EASYCOLAB_API_KEY" -c "model_providers.easycolab.wire_api=responses"`;
     }
     if (osMode === 'cmd') {
-      return `set "EASYCOLAB_API_KEY=${key}" && codex -m "${mdl}" -c model_provider=easycolab -c model_providers.easycolab.name=EasyColab -c model_providers.easycolab.base_url=${gw}/v1 -c model_providers.easycolab.env_key=EASYCOLAB_API_KEY -c model_providers.easycolab.wire_api=responses`;
+      const npPart = noProxy ? ` && set "NO_PROXY=${noProxy}"` : '';
+      return `set "EASYCOLAB_API_KEY=${key}"${npPart} && codex -m "${mdl}" -c model_provider=easycolab -c model_providers.easycolab.name=EasyColab -c model_providers.easycolab.base_url=${gw}/v1 -c model_providers.easycolab.env_key=EASYCOLAB_API_KEY -c model_providers.easycolab.wire_api=responses`;
     }
-    return `EASYCOLAB_API_KEY="${key}" codex -m "${mdl}" -c "model_provider=easycolab" -c "model_providers.easycolab.name=EasyColab" -c "model_providers.easycolab.base_url=${gw}/v1" -c "model_providers.easycolab.env_key=EASYCOLAB_API_KEY" -c "model_providers.easycolab.wire_api=responses"`;
+    const npPart = noProxy ? ` NO_PROXY="${noProxy}"` : '';
+    return `EASYCOLAB_API_KEY="${key}"${npPart} codex -m "${mdl}" -c "model_provider=easycolab" -c "model_providers.easycolab.name=EasyColab" -c "model_providers.easycolab.base_url=${gw}/v1" -c "model_providers.easycolab.env_key=EASYCOLAB_API_KEY" -c "model_providers.easycolab.wire_api=responses"`;
   }
   if (tool === 'dsh') {
     if (osMode === 'ps') {
@@ -7238,12 +7269,10 @@ function _styleCliPill(id, active, accentBg, accentBorder, accentColor) {
     el.style.background = accentBg;
     el.style.borderColor = accentBorder;
     el.style.color = accentColor;
-    el.style.fontWeight = '700';
   } else {
     el.style.background = 'transparent';
     el.style.borderColor = 'transparent';
     el.style.color = '#94a3b8';
-    el.style.fontWeight = '500';
   }
 }
 
@@ -7260,11 +7289,11 @@ function updateClientSnippets() {
   const peerBadge = document.getElementById('cliPeerSyncBadge');
   const selfBtn = document.getElementById('btnCliGwSelf');
   if (selfBtn) {
-    selfBtn.innerText = _isLoopbackPanelHost() ? '🏠 本机 :30000' : '🏠 当前局域网 :30000';
-    selfBtn.title = localGw;
+    selfBtn.innerText = _isLoopbackPanelHost() ? '🏠 本机' : '🏠 局域网';
+    selfBtn.title = `${localGw}（当前面板固定 :30000 网关）`;
   }
   if (peerBtn) {
-    peerBtn.style.display = peer ? 'inline-block' : 'none';
+    peerBtn.style.display = peer ? 'inline-flex' : 'none';
     if (peer) peerBtn.title = `${peer}（Mac 开机/切换模型自动同步）`;
   }
   if (peerBadge) {
@@ -7298,29 +7327,32 @@ function updateClientSnippets() {
       el.style.background = bg;
       el.style.borderColor = bd;
       el.style.color = fg;
-      el.style.fontWeight = '700';
     } else {
       el.style.background = 'rgba(15,23,42,0.7)';
       el.style.borderColor = '#334155';
       el.style.color = '#94a3b8';
-      el.style.fontWeight = '500';
     }
   });
 
   const cfgBtn = document.getElementById('btnCopyClientConfig');
   if (cfgBtn) {
     if (_clientToolTab === 'codex') {
-      cfgBtn.style.display = 'inline-block';
-      cfgBtn.innerText = '📄 复制 config.toml';
+      cfgBtn.style.display = 'inline-flex';
+      cfgBtn.innerText = '📄 config.toml';
     } else if (_clientToolTab === 'dsh') {
-      cfgBtn.style.display = 'inline-block';
-      cfgBtn.innerText = '📄 复制 cordis.patch.yml';
+      cfgBtn.style.display = 'inline-flex';
+      cfgBtn.innerText = '📄 cordis.patch.yml';
     } else {
       cfgBtn.style.display = 'none';
     }
   }
 
   const gw = getSelectedClientGateway();
+  const metaEl = document.getElementById('cliCodeMeta');
+  if (metaEl) {
+    const osTag = _clientOsMode === 'ps' ? '🪟 PowerShell' : (_clientOsMode === 'cmd' ? '💻 CMD' : '🍎 Mac/Linux');
+    metaEl.innerText = `${osTag}  ·  ${gw}`;
+  }
   const mayaLink = document.getElementById('lnkMayaConsole');
   if (mayaLink) {
     const safeGw = gw.startsWith('http') && !gw.includes('<') ? gw : localGw;
@@ -7344,7 +7376,7 @@ function updateClientSnippets() {
     } else if (_clientGwMode === 'self' && _isLoopbackPanelHost() && (_clientOsMode === 'ps' || _clientOsMode === 'cmd')) {
       notes.push('💡 提示：在局域网 Windows 电脑上请使用 Unraid 局域网 :30000 或在 Windows 浏览器直接打开 Unraid 面板复制');
     } else if (_clientToolTab === 'claude') {
-      notes.push('💡 Claude Code 直连 Anthropic /v1/messages（GLM-5.3-Flash 与 Qwen3.8-27B 均原生支持）；PowerShell 粘贴整行回车即启');
+      notes.push('💡 已自动加 --setting-sources local、清空 ANTHROPIC_API_KEY 并设局域网 NO_PROXY，避免被 ~/.claude/settings.json 旧中转配置覆盖导致 403 余额不足');
     } else if (_clientToolTab === 'codex') {
       notes.push('💡 Codex CLI 走 Responses API（wire_api="responses"），不覆盖原 OpenAI Key；也可点「复制 config.toml」一次永久写入');
     } else if (_clientToolTab === 'dsh') {
